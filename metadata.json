@@ -1,0 +1,8 @@
+{
+  "name": "Cadence",
+  "description": "AI-powered job scout that analyzes your resume, searches LinkedIn and leading job boards, delivers scheduled daily match reports, and tailors your resume per listing with full change-by-change review before submission.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
