@@ -1,0 +1,472 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Private per-user Cadence workspace settings, active resume pointer, search criteria, and digest preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "activeResumeProfileId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "criteria": {
+          "type": "object",
+          "description": "Job search criteria and saved search presets."
+        },
+        "digestSettings": {
+          "type": "object",
+          "description": "Daily digest email schedule and thresholds."
+        },
+        "lastSearchAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "syncedGmailMessageIds": {
+          "type": "array",
+          "description": "Bounded list of already synced Gmail message IDs (max 300)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "criteria",
+        "digestSettings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedResumeProfile": {
+      "title": "SavedResumeProfile",
+      "description": "A named master resume profile belonging to a user so they can switch between career tracks.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "headline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "yearsExperience": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2500
+        },
+        "skills": {
+          "type": "array",
+          "description": "Extracted skills (max 60)."
+        },
+        "targetRoles": {
+          "type": "array",
+          "description": "Target role titles (max 15)."
+        },
+        "highlights": {
+          "type": "array",
+          "description": "Resume highlights (max 15)."
+        },
+        "rawText": {
+          "type": "string",
+          "maxLength": 60000
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "hasOriginalPdf": {
+          "type": "boolean"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "label",
+        "rawText",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedJobMatch": {
+      "title": "SavedJobMatch",
+      "description": "A matched or tracked job listing with application tracker, tailored resume, cover letter, and interview prep kit.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "workMode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "salaryRange": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "sourcePlatform": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "listingUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "postedDate": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "descriptionSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "keyRequirements": {
+          "type": "array",
+          "description": "Key requirements (max 30)."
+        },
+        "matchScore": {
+          "type": "number"
+        },
+        "matchRationale": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "matchedSkills": {
+          "type": "array",
+          "description": "Matched skills (max 40)."
+        },
+        "missingSkills": {
+          "type": "array",
+          "description": "Missing skills (max 40)."
+        },
+        "tailoringTips": {
+          "type": "array",
+          "description": "Tailoring tips (max 20)."
+        },
+        "groundedSources": {
+          "type": "array",
+          "description": "Grounded source links (max 20)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "saved", "applied", "dismissed"]
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "submissionPreference": {
+          "type": "string",
+          "enum": ["original", "tailored"]
+        },
+        "tailoredResume": {
+          "type": "object",
+          "description": "Optional tailored resume draft and diff items."
+        },
+        "coverLetter": {
+          "type": "object",
+          "description": "Optional AI-generated tailored cover letter."
+        },
+        "interviewPrep": {
+          "type": "object",
+          "description": "Optional AI-generated role-specific interview prep kit."
+        },
+        "discoveredAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "applicationTracker": {
+          "type": "object",
+          "description": "Deadlines, follow-ups, interviews, and activity timeline."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "title",
+        "company",
+        "matchScore",
+        "status",
+        "submissionPreference",
+        "discoveredAt",
+        "applicationTracker",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedIgnoredJob": {
+      "title": "SavedIgnoredJob",
+      "description": "A job listing marked as not a good fit so future searches exclude it and learn negative preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 320
+        },
+        "listingUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "workMode": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "sourcePlatform": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "matchScore": {
+          "type": "number"
+        },
+        "ignoredAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "originalJob": {
+          "type": "object",
+          "description": "Optional snapshot of the ignored job for one-click restore."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "key",
+        "title",
+        "company",
+        "matchScore",
+        "ignoredAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedDigestReport": {
+      "title": "SavedDigestReport",
+      "description": "A generated daily digest email report archived in the user's workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "generatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "scheduledForDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "trigger": {
+          "type": "string",
+          "enum": ["scheduled", "manual"]
+        },
+        "recipientEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "matchCount": {
+          "type": "number"
+        },
+        "averageMatchScore": {
+          "type": "number"
+        },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": ["sent_gmail", "sent_smtp", "ready_manual", "failed"]
+        },
+        "deliveryNote": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "items": {
+          "type": "array",
+          "description": "Matched jobs included in this digest report (max 30)."
+        },
+        "htmlBody": {
+          "type": "string",
+          "maxLength": 150000
+        },
+        "textBody": {
+          "type": "string",
+          "maxLength": 80000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "generatedAt",
+        "scheduledForDate",
+        "trigger",
+        "subject",
+        "matchCount",
+        "averageMatchScore",
+        "deliveryStatus",
+        "items",
+        "htmlBody",
+        "textBody",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Private per-user workspace root document containing search criteria, active resume pointer, and digest settings."
+    },
+    "/users/{userId}/resumes/{resumeId}": {
+      "schema": { "$ref": "#/entities/SavedResumeProfile" },
+      "description": "Multiple named master resume profiles owned by the user."
+    },
+    "/users/{userId}/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/SavedJobMatch" },
+      "description": "Matched, saved, and applied job listings including tailored resumes, cover letters, interview prep, and tracker data."
+    },
+    "/users/{userId}/ignoredJobs/{ignoredId}": {
+      "schema": { "$ref": "#/entities/SavedIgnoredJob" },
+      "description": "Jobs marked as not a good fit for exclusion and preference learning."
+    },
+    "/users/{userId}/digests/{digestId}": {
+      "schema": { "$ref": "#/entities/SavedDigestReport" },
+      "description": "Generated daily digest reports."
+    }
+  }
+}

@@ -24,6 +24,7 @@ import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { SearchProgressPanel } from './SearchProgressPanel.tsx';
 import type {
   ApplicationTracker,
+  DigestReport,
   IgnoredJob,
   JobMatch,
   JobStatus,
@@ -66,6 +67,10 @@ interface JobsViewProps {
   searchProgress: SearchProgressState | null;
   onStopSearch: () => void;
   onDismissSearchProgress: () => void;
+  defaultRecipientEmail?: string;
+  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestReport | null>;
+  onGenerateReportOnly?: () => Promise<DigestReport | null>;
+  onOpenDigest?: () => void;
 }
 
 type FilterKey = 'active' | 'new' | 'saved' | 'tailored' | 'applied' | 'dismissed' | 'ignored';
@@ -114,6 +119,10 @@ export function JobsView({
   searchProgress,
   onStopSearch,
   onDismissSearchProgress,
+  defaultRecipientEmail,
+  onSendReportViaGmail,
+  onGenerateReportOnly,
+  onOpenDigest,
 }: JobsViewProps) {
   const [filter, setFilter] = useState<FilterKey>('active');
   const [query, setQuery] = useState('');
@@ -476,6 +485,10 @@ export function JobsView({
             }, 30);
             return true;
           }}
+          defaultRecipientEmail={defaultRecipientEmail}
+          onSendReportViaGmail={onSendReportViaGmail}
+          onGenerateReportOnly={onGenerateReportOnly}
+          onOpenDigest={onOpenDigest}
         />
       )}
 
@@ -542,6 +555,8 @@ export function JobsView({
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={pasteTitle}
                 onChange={(e) => setPasteTitle(e.target.value)}
                 placeholder="Job title (optional)"
@@ -549,6 +564,8 @@ export function JobsView({
               />
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={pasteCompany}
                 onChange={(e) => setPasteCompany(e.target.value)}
                 placeholder="Company (optional)"
@@ -563,6 +580,8 @@ export function JobsView({
               />
             </div>
             <textarea
+              spellCheck={true}
+              autoCorrect="on"
               rows={5}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
@@ -642,6 +661,8 @@ export function JobsView({
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
             <input
               type="text"
+              spellCheck={true}
+              autoCorrect="on"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter title, company, skill..."

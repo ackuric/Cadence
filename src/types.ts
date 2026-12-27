@@ -1,4 +1,6 @@
 export interface ResumeProfile {
+  id?: string;
+  label?: string;
   fullName: string;
   headline: string;
   email: string;
@@ -12,6 +14,63 @@ export interface ResumeProfile {
   fileName: string | null;
   updatedAt: string | null;
   hasOriginalPdf?: boolean;
+}
+
+export interface SavedResumeProfile extends ResumeProfile {
+  id: string;
+  label: string;
+}
+
+export type CoverLetterTone = 'professional' | 'warm' | 'concise' | 'executive';
+
+export interface CoverLetterDraft {
+  tone: CoverLetterTone;
+  subjectLine: string;
+  body: string;
+  highlightsUsed: string[];
+  generatedAt: string;
+  updatedAt: string;
+}
+
+export type InterviewPrepCategory =
+  | 'behavioral'
+  | 'role_specific'
+  | 'clinical_or_technical'
+  | 'culture';
+
+export interface InterviewPrepQuestion {
+  id: string;
+  category: InterviewPrepCategory;
+  question: string;
+  whyAsked: string;
+  suggestedAnswer: string;
+  starPoints: string[];
+  practiced?: boolean;
+}
+
+export interface InterviewPrepKit {
+  roleSummary: string;
+  talkingPoints: string[];
+  gapMitigations: string[];
+  questions: InterviewPrepQuestion[];
+  questionsToAsk: string[];
+  generatedAt: string;
+  updatedAt: string;
+}
+
+export interface PreferenceSignals {
+  favoritedRoles: Array<{
+    title: string;
+    company: string;
+    workMode: string;
+    matchedSkills: string[];
+  }>;
+  ignoredRoles: Array<{
+    title: string;
+    company: string;
+    workMode: string;
+    location: string;
+  }>;
 }
 
 export type WorkMode = 'any' | 'remote' | 'hybrid' | 'onsite';
@@ -162,12 +221,15 @@ export interface JobMatch {
   isFavorite?: boolean;
   submissionPreference: SubmissionVersion;
   tailoredResume: TailoredResume | null;
+  coverLetter?: CoverLetterDraft | null;
+  interviewPrep?: InterviewPrepKit | null;
   discoveredAt: string;
   notes: string;
   applicationTracker: ApplicationTracker;
 }
 
 export interface IgnoredJob {
+  id?: string;
   key: string; // normalized "company::title"
   listingUrl: string;
   title: string;
@@ -280,6 +342,8 @@ export interface SmtpStatus {
 
 export interface WorkspaceState {
   resume: ResumeProfile;
+  resumeProfiles?: SavedResumeProfile[];
+  activeResumeProfileId?: string;
   criteria: SearchCriteria;
   jobs: JobMatch[];
   ignoredJobs?: IgnoredJob[];
@@ -342,4 +406,3 @@ export interface SearchProgressState {
   retryHint: string | null;
   modelUsed: string;
 }
-

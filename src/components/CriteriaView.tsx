@@ -505,6 +505,8 @@ export function CriteriaView({
           >
             <input
               type="text"
+              spellCheck={true}
+              autoCorrect="on"
               autoFocus
               value={newPresetName}
               onChange={(e) => setNewPresetName(e.target.value)}
@@ -554,6 +556,8 @@ export function CriteriaView({
               </label>
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={targetTitlesText}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -573,6 +577,8 @@ export function CriteriaView({
                   </label>
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={locationsText}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -735,6 +741,8 @@ export function CriteriaView({
                 </label>
                 <input
                   type="text"
+                  spellCheck={true}
+                  autoCorrect="on"
                   value={includeKeywordsText}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -751,6 +759,8 @@ export function CriteriaView({
                 </label>
                 <input
                   type="text"
+                  spellCheck={true}
+                  autoCorrect="on"
                   value={excludeKeywordsText}
                   onChange={(e) => {
                     const val = e.target.value;

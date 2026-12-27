@@ -1,4 +1,4 @@
-import type { ResumeProfile, SearchCriteria } from '../src/types.ts';
+import type { PreferenceSignals, ResumeProfile, SearchCriteria } from '../src/types.ts';
 import { LIVE_FEED_NAMES as SHARED_LIVE_FEED_NAMES, normalizeEnabledFeeds } from '../src/lib/jobSources.ts';
 
 function isSafeHttpUrl(rawUrl: string): boolean {
@@ -255,6 +255,79 @@ async function fetchTextWithTimeout(url: string, parentSignal?: AbortSignal, tim
   return res.text();
 }
 
+const GENERIC_TITLE_WORDS = new Set([
+  'manager',
+  'director',
+  'lead',
+  'senior',
+  'junior',
+  'staff',
+  'principal',
+  'associate',
+  'assistant',
+  'coordinator',
+  'specialist',
+  'officer',
+  'analyst',
+  'consultant',
+  'representative',
+  'supervisor',
+  'head',
+  'vice',
+  'president',
+  'chief',
+  'program',
+  'project',
+  'operations',
+  'general',
+  'regional',
+  'site',
+  'department',
+  'services',
+  'service',
+  'team',
+  'area',
+]);
+
+function extractDomainHints(resume: ResumeProfile, criteria: SearchCriteria): string[] {
+  const hints: string[] = [];
+  for (const kw of criteria.includeKeywords) {
+    const clean = kw.trim();
+    if (clean.length >= 3) hints.push(clean);
+  }
+
+  const profileSource = `${resume.headline || ''} ${(resume.targetRoles || []).join(' ')} ${resume.summary || ''} ${(resume.skills || []).slice(0, 15).join(' ')} ${(resume.rawText || '').slice(0, 1800)}`.toLowerCase();
+  const domainSignals: Array<[RegExp, string]> = [
+    [/\b(social work|social worker|msw|bsw|lcsw|lsw)\b/i, 'social work'],
+    [/\b(social services|human services)\b/i, 'social services'],
+    [/\b(behavioral health|mental health)\b/i, 'behavioral health'],
+    [/\b(case management|residential|child welfare|housing|homeless)\b/i, 'case management'],
+    [/\b(clinical|healthcare|hospital|patient care|public health)\b/i, 'healthcare'],
+    [/\b(nonprofit|community|outreach|advocacy)\b/i, 'nonprofit'],
+    [/\b(cybersecurity|infosec|security)\b/i, 'cybersecurity'],
+    [/\b(supply chain|logistics|procurement)\b/i, 'supply chain'],
+    [/\b(fintech|banking|financial services|accounting)\b/i, 'finance'],
+    [/\b(saas|software|cloud|devops)\b/i, 'software'],
+    [/\b(human resources|talent acquisition|people ops)\b/i, 'human resources'],
+    [/\b(education|higher ed|university|curriculum)\b/i, 'education'],
+  ];
+  for (const [pattern, label] of domainSignals) {
+    if (pattern.test(profileSource)) {
+      hints.push(label);
+    }
+  }
+  return Array.from(new Set(hints)).slice(0, 3);
+}
+
+function isBroadGenericTitle(title: string): boolean {
+  const words = title
+    .toLowerCase()
+    .split(/[^a-z0-9+]+/)
+    .filter((w) => w.length >= 2);
+  if (words.length === 0) return true;
+  return words.every((w) => GENERIC_TITLE_WORDS.has(w) || STOP_WORDS.has(w));
+}
+
 function buildSearchQueries(resume: ResumeProfile, criteria: SearchCriteria): string[] {
   const seeds = [
     ...criteria.targetTitles,
@@ -265,7 +338,34 @@ function buildSearchQueries(resume: ResumeProfile, criteria: SearchCriteria): st
     .filter(Boolean);
 
   if (seeds.length === 0) return ['Program Manager', 'Operations Manager'];
-  return Array.from(new Set(seeds)).slice(0, 3);
+
+  const uniqueSeeds = Array.from(new Set(seeds));
+  const domainHints = extractDomainHints(resume, criteria);
+  const queries: string[] = [];
+
+  // Preserve the user's explicit target titles; only pair a domain hint when a target title
+  // is broad/generic (e.g. "Program Manager" or "Operations Manager") so boards return in-field roles.
+  if (domainHints.length > 0 && isBroadGenericTitle(uniqueSeeds[0])) {
+    const primaryHint = domainHints[0];
+    if (!uniqueSeeds[0].toLowerCase().includes(primaryHint.toLowerCase())) {
+      queries.push(`${uniqueSeeds[0]} ${primaryHint}`);
+    }
+  }
+
+  for (const s of uniqueSeeds) {
+    if (!queries.includes(s)) queries.push(s);
+  }
+
+  // If the user has only 1-2 titles and none mention their primary domain, add a domain-focused query
+  if (domainHints.length > 0 && queries.length < 3) {
+    const primaryHint = domainHints[0];
+    const hasDomainInQueries = queries.some((q) => q.toLowerCase().includes(primaryHint.toLowerCase()));
+    if (!hasDomainInQueries) {
+      queries.push(`${uniqueSeeds[0]} ${primaryHint}`);
+    }
+  }
+
+  return Array.from(new Set(queries)).slice(0, 3);
 }
 
 function extractCoreKeywords(resume: ResumeProfile, criteria: SearchCriteria): string[] {
@@ -425,8 +525,9 @@ async function enrichLinkedInDetails(
   configuredMode: SearchCriteria['workMode'],
   signal?: AbortSignal
 ): Promise<number> {
-  const targets = jobs.filter((j) => Boolean(j.linkedInId)).slice(0, 5);
+  const targets = jobs.filter((j) => Boolean(j.linkedInId)).slice(0, 9);
   let enriched = 0;
+  let consecutiveErrors = 0;
 
   for (const job of targets) {
     if (signal?.aborted) break;
@@ -434,7 +535,7 @@ async function enrichLinkedInDetails(
       const detailHtml = await fetchTextWithTimeout(
         `https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${job.linkedInId}`,
         signal,
-        4500
+        4000
       );
       const descMatch = detailHtml.match(/show-more-less-html__markup[^>]*>([\s\S]*?)<\/div>/);
       const descText = descMatch ? htmlToPlainText(descMatch[1]).slice(0, 2200) : '';
@@ -449,11 +550,13 @@ async function enrichLinkedInDetails(
           }
         }
         enriched++;
+        consecutiveErrors = 0;
       }
     } catch {
-      break;
+      consecutiveErrors++;
+      if (consecutiveErrors >= 2) break;
     }
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await new Promise((resolve) => setTimeout(resolve, 120));
   }
   return enriched;
 }
@@ -612,7 +715,7 @@ async function enrichGovernmentJobsDetails(
   jobs: LiveFeedJob[],
   signal?: AbortSignal
 ): Promise<number> {
-  const targets = jobs.filter((j) => j.sourcePlatform === 'GovernmentJobs').slice(0, 5);
+  const targets = jobs.filter((j) => j.sourcePlatform === 'GovernmentJobs').slice(0, 8);
   if (targets.length === 0) return 0;
 
   let enriched = 0;
@@ -653,7 +756,7 @@ async function enrichBuiltInDetails(
   jobs: LiveFeedJob[],
   signal?: AbortSignal
 ): Promise<number> {
-  const targets = jobs.filter((j) => j.sourcePlatform === 'Built In').slice(0, 5);
+  const targets = jobs.filter((j) => j.sourcePlatform === 'Built In').slice(0, 8);
   if (targets.length === 0) return 0;
 
   let enriched = 0;
@@ -967,14 +1070,190 @@ function isUsOrGlobalLocation(locationText: string): boolean {
   return false;
 }
 
+interface DomainClusterDef {
+  id: string;
+  profilePattern: RegExp;
+  titleMatchPattern: RegExp;
+  bodyMatchPattern: RegExp;
+  exclusiveTitleClash?: RegExp;
+}
+
+const DOMAIN_CLUSTERS: DomainClusterDef[] = [
+  {
+    id: 'human_services',
+    profilePattern:
+      /\b(social work|social worker|msw|bsw|lcsw|lsw|social service|residential|case management|case manager|human service|behavioral health|crisis intervention|child welfare|mental health|nonprofit|counseling|housing|homeless|youth services|community outreach|veteran|advocacy|rehabilitation|substance use|discharge planning)\b/i,
+    titleMatchPattern:
+      /\b(social work|social worker|msw|lcsw|lsw|social service|residential|case management|case manager|caseworker|case worker|human service|behavioral|crisis|child welfare|mental health|nonprofit|counselor|counseling|therapist|clinician|housing|homeless|youth|community|outreach|veteran|advocate|advocacy|rehabilitation|substance use|forensic|intake|family services|care coordinator|care manager|care navigator|discharge planner|subsidy)\b/i,
+    bodyMatchPattern:
+      /\b(social work|social worker|msw|lcsw|social service|case management|behavioral health|mental health|crisis intervention|child welfare|nonprofit|human service|trauma-informed|housing|homeless|community outreach|grant compliance|biopsychosocial|discharge planning)\b/i,
+  },
+  {
+    id: 'healthcare_clinical',
+    profilePattern:
+      /\b(clinical|healthcare|health care|hospital|patient care|hipaa|ehr|epic|medical|nursing|public health|care coordination|outpatient|inpatient|medicaid|medicare|clinic)\b/i,
+    titleMatchPattern:
+      /\b(clinical|healthcare|health care|health|hospital|patient|medical|care coordination|clinic|outpatient|inpatient|integrated health|population health|public health|wellness|behavioral)\b/i,
+    bodyMatchPattern:
+      /\b(clinical|healthcare|hipaa|patient|hospital|medicaid|medicare|care coordination|ehr|medical)\b/i,
+  },
+  {
+    id: 'software_it',
+    profilePattern:
+      /\b(software engineer|full[\s-]?stack|backend|frontend|devops|kubernetes|docker|aws|gcp|azure|cloud architect|cybersecurity|infosec|site reliability|machine learning|data engineer|data scientist|technical program manager|it infrastructure|network engineer|salesforce developer|enterprise architecture)\b/i,
+    titleMatchPattern:
+      /\b(software|full[\s-]?stack|backend|frontend|devops|cloud|cybersecurity|infosec|network infrastructure|technical program manager|technical infrastructure|technology modernization|it infrastructure|data center|machine learning|ai engineer|data engineer|data scientist|systems engineer|platform engineer|site reliability|\btipm\b|\btpm\b|it project|erp|sap)\b/i,
+    bodyMatchPattern:
+      /\b(kubernetes|terraform|ci\/cd|microservices|distributed systems|python|golang|rust|c\+\+|react|typescript|sql database|aws|azure|network infrastructure)\b/i,
+    exclusiveTitleClash:
+      /\b(technical program manager|technical infrastructure|network infrastructure|technology modernization|software engineer|devops|full[\s-]?stack|cloud architect|cybersecurity|data center|site reliability|machine learning|ai engineer|systems engineer|platform engineer|\btipm\b|\btpm\b|firmware|embedded)\b/i,
+  },
+  {
+    id: 'hardware_aerospace',
+    profilePattern:
+      /\b(hardware engineer|semiconductor|asic|pcb|mechanical engineer|electrical engineer|civil engineer|aerospace|propulsion|robotics|nuclear|fusion|automotive|manufacturing engineer|machining|industrial engineer|construction management)\b/i,
+    titleMatchPattern:
+      /\b(hardware|semiconductor|asic|pcb|mechanical|electrical|civil engineer|aerospace|propulsion|biprops|space|satellite|robotics|fusion|nuclear|automotive|bicycle|manufacturing|machining|operations engineering|industrial engineer|construction|structural|chemical engineer|biomedical device)\b/i,
+    bodyMatchPattern:
+      /\b(cad|solidworks|pcb|semiconductor|propulsion|aerospace|cnc|machining|manufacturing floor|hardware engineering|mechanical design)\b/i,
+    exclusiveTitleClash:
+      /\b(hardware|firmware|semiconductor|asic|pcb|mechanical|electrical|civil engineer|aerospace|propulsion|biprops|space|satellite|robotics|fusion|nuclear|automotive|bicycle|manufacturing|machining|operations engineering|construction|structural|technician education)\b/i,
+  },
+  {
+    id: 'marketing_sales',
+    profilePattern:
+      /\b(marketing|brand strategy|creative director|go-to-market|gtm|account executive|sales operations|revenue operations|demand gen|seo|sem|paid media|business development|b2b sales|saas sales)\b/i,
+    titleMatchPattern:
+      /\b(marketing|brand creative|brand|creative|go-to-market|gtm|account executive|account manager|sales|revenue|demand gen|growth marketing|product marketing|business development|partnerships|merchandising|advertising|copywriter)\b/i,
+    bodyMatchPattern:
+      /\b(demand generation|paid media|brand campaign|sales quota|pipeline generation|go-to-market|crm pipeline|conversion rate)\b/i,
+    exclusiveTitleClash:
+      /\b(marketing|brand creative|go-to-market|gtm|account executive|sales manager|sales director|account manager|demand gen|product marketing|advertising|merchandising)\b/i,
+  },
+  {
+    id: 'finance_legal',
+    profilePattern:
+      /\b(cpa|certified public accountant|accounting|audit|taxation|controller|investment banking|private equity|portfolio manager|attorney|general counsel|litigation|paralegal|juris doctor)\b/i,
+    titleMatchPattern:
+      /\b(cpa|accountant|accounting|audit|tax|controller|treasury|investment|private equity|wealth management|attorney|counsel|legal|litigation|paralegal|underwriter|actuary)\b/i,
+    bodyMatchPattern:
+      /\b(gaap|sox compliance|tax return|financial audit|general ledger|litigation|legal counsel|securities)\b/i,
+    exclusiveTitleClash:
+      /\b(cpa|accountant|accounting|tax manager|tax director|audit manager|controller|attorney|counsel|litigation|paralegal|actuary|underwriter)\b/i,
+  },
+  {
+    id: 'supply_logistics',
+    profilePattern:
+      /\b(supply chain|warehouse|logistics|freight|procurement|inventory management|distribution center|fleet operations)\b/i,
+    titleMatchPattern:
+      /\b(supply chain|warehouse|logistics|freight|procurement|inventory|distribution center|fleet|fulfillment)\b/i,
+    bodyMatchPattern:
+      /\b(supply chain|warehouse management|freight|3pl|inventory forecasting|procurement)\b/i,
+    exclusiveTitleClash:
+      /\b(supply chain|warehouse|logistics|freight|fleet|distribution center)\b/i,
+  },
+  {
+    id: 'hr_people',
+    profilePattern:
+      /\b(human resources|hrbp|talent acquisition|recruiting|compensation|benefits administration|people operations|payroll|shrm|phr)\b/i,
+    titleMatchPattern:
+      /\b(human resources|hrbp|talent acquisition|recruiter|recruiting|compensation|benefits|people operations|payroll)\b/i,
+    bodyMatchPattern:
+      /\b(human resources|talent acquisition|hris|workday hcm|employee relations|compensation benchmarking)\b/i,
+    exclusiveTitleClash:
+      /\b(human resources|hrbp|talent acquisition|recruiter|recruiting|compensation|payroll)\b/i,
+  },
+];
+
+const LICENSE_GATES: Array<{ titleRegex: RegExp; resumeRegex: RegExp }> = [
+  { titleRegex: /\b(registered nurse|nurse manager|nurse program|nurse practitioner|travel nurse|nurse\s+[ivx\d]+|\brn\b|\bnp\b|\bbsn\b|\bmsn\b)\b/i, resumeRegex: /\b(registered nurse|\brn\b|\bbsn\b|\bmsn\b|nurse practitioner|nursing license)\b/i },
+  { titleRegex: /\b(licensed clinical social worker|\blcsw\b|licensed therapist|\blpc\b|\blmft\b|licensed professional counselor|licensed marriage and family|clinical psychologist|\bpsyd\b)\b/i, resumeRegex: /\b(licensed clinical social worker|\blcsw\b|\blpc\b|\blmft\b|licensed therapist|licensed professional counselor|clinical license|clinical psychologist|\bpsyd\b)\b/i },
+  { titleRegex: /\b(physician|medical director|\bmd\b|\bdo\b)\b/i, resumeRegex: /\b(physician|medical doctor|\bmd\b|\bdo\b|board certified)\b/i },
+  { titleRegex: /\b(pharmacist|\bpharmd\b)\b/i, resumeRegex: /\b(pharmacist|\bpharmd\b|pharmacy license)\b/i },
+  { titleRegex: /\b(physical therapist|occupational therapist|speech[\s-]language pathologist)\b/i, resumeRegex: /\b(physical therapist|\bdpt\b|occupational therapist|\botr\b|speech[\s-]language)\b/i },
+  { titleRegex: /\b(\bcpa\b|certified public accountant)\b/i, resumeRegex: /\b(\bcpa\b|certified public accountant)\b/i },
+  { titleRegex: /\b(attorney|general counsel|associate counsel)\b/i, resumeRegex: /\b(attorney|juris doctor|\bjd\b|bar admission|esquire)\b/i },
+];
+
+interface CompiledPreferences {
+  positiveTokens: Set<string>;
+  positiveCompanies: Set<string>;
+  negativeTokens: Set<string>;
+  negativeCompanies: Set<string>;
+}
+
+function compilePreferenceSignals(
+  signals: PreferenceSignals | undefined,
+  criteria: SearchCriteria
+): CompiledPreferences | null {
+  if (!signals) return null;
+  const favs = signals.favoritedRoles ?? [];
+  const ignored = signals.ignoredRoles ?? [];
+  if (favs.length === 0 && ignored.length === 0) return null;
+
+  const targetTitleWords = new Set(
+    criteria.targetTitles
+      .flatMap((t) => t.toLowerCase().split(/[^a-z0-9+]+/))
+      .filter((w) => w.length >= 4)
+  );
+
+  const positiveTokens = new Set<string>();
+  const positiveCompanies = new Set<string>();
+  for (const fav of favs.slice(0, 20)) {
+    const comp = (fav.company || '').toLowerCase().trim();
+    if (comp.length >= 3) positiveCompanies.add(comp);
+    for (const word of (fav.title || '').toLowerCase().split(/[^a-z0-9+]+/)) {
+      if (word.length >= 4 && !STOP_WORDS.has(word) && !GENERIC_TITLE_WORDS.has(word)) {
+        positiveTokens.add(word);
+      }
+    }
+    for (const sk of fav.matchedSkills ?? []) {
+      const clean = sk.toLowerCase().trim();
+      if (clean.length >= 3 && !STOP_WORDS.has(clean)) {
+        positiveTokens.add(clean);
+      }
+    }
+  }
+
+  const ignoredTokenFreq = new Map<string, number>();
+  const negativeCompanies = new Set<string>();
+  for (const ig of ignored.slice(0, 30)) {
+    const comp = (ig.company || '').toLowerCase().trim();
+    if (comp.length >= 3 && !positiveCompanies.has(comp)) {
+      negativeCompanies.add(comp);
+    }
+    for (const word of (ig.title || '').toLowerCase().split(/[^a-z0-9+]+/)) {
+      if (
+        word.length >= 4 &&
+        !STOP_WORDS.has(word) &&
+        !GENERIC_TITLE_WORDS.has(word) &&
+        !positiveTokens.has(word) &&
+        !targetTitleWords.has(word)
+      ) {
+        ignoredTokenFreq.set(word, (ignoredTokenFreq.get(word) ?? 0) + 1);
+      }
+    }
+  }
+
+  const negativeTokens = new Set<string>();
+  for (const [token, count] of ignoredTokenFreq.entries()) {
+    // Only learn negative title tokens that don't clash with favorites or explicit target titles
+    if (count >= 1) negativeTokens.add(token);
+  }
+
+  return { positiveTokens, positiveCompanies, negativeTokens, negativeCompanies };
+}
+
 function computeLocalRelevance(
   job: LiveFeedJob,
   criteria: SearchCriteria,
   resume: ResumeProfile,
-  coreKeywords: string[]
+  coreKeywords: string[],
+  compiledPrefs?: CompiledPreferences | null
 ): number {
   const titleLower = job.title.toLowerCase();
-  const haystack = `${job.title} ${job.company} ${job.location} ${job.descriptionText.slice(0, 1800)}`.toLowerCase();
+  const companyLower = job.company.toLowerCase();
+  const haystack = `${job.title} ${job.company} ${job.location} ${job.descriptionText.slice(0, 2200)}`.toLowerCase();
   let score = 0;
 
   // Hard check: excluded keywords or companies
@@ -985,29 +1264,48 @@ function computeLocalRelevance(
     }
   }
 
-  // Title phrase matches (highest weight)
+  // Title phrase matches — use BEST single target match (do NOT stack generic "manager" across multiple targets)
   const targetTitles = criteria.targetTitles.length > 0 ? criteria.targetTitles : resume.targetRoles;
+  let bestTitleScore = 0;
   for (const target of targetTitles) {
     const clean = target.toLowerCase().trim();
     if (!clean) continue;
     if (titleLower.includes(clean)) {
-      score += 45;
+      // Exact specific title (e.g. "Social Services Manager") earns more than a broad generic title ("Program Manager")
+      const candidateScore = isBroadGenericTitle(clean) ? 26 : 44;
+      if (candidateScore > bestTitleScore) bestTitleScore = candidateScore;
     } else {
-      const parts = clean.split(/\s+/).filter((w) => w.length >= 4);
-      const hits = parts.filter((w) => titleLower.includes(w)).length;
-      if (hits > 0) score += hits * 14;
+      const words = clean.split(/[^a-z0-9+]+/).filter((w) => w.length >= 4);
+      const specificWords = words.filter((w) => !GENERIC_TITLE_WORDS.has(w) && !STOP_WORDS.has(w));
+      const genericWords = words.filter((w) => GENERIC_TITLE_WORDS.has(w));
+
+      let partial = 0;
+      const specificHits = specificWords.filter((w) => titleLower.includes(w)).length;
+      const genericHits = genericWords.filter((w) => titleLower.includes(w)).length;
+      if (specificWords.length > 0 && specificHits > 0) {
+        partial += specificHits * 16 + Math.min(8, genericHits * 4);
+      } else if (genericHits >= 2) {
+        partial += 14;
+      } else if (genericHits === 1) {
+        partial += 5;
+      }
+      if (partial > bestTitleScore) bestTitleScore = partial;
     }
   }
+  score += bestTitleScore;
 
-  // Include keywords
+  // Include keywords (strong user intent)
   for (const inc of criteria.includeKeywords) {
     const clean = inc.toLowerCase().trim();
-    if (clean && haystack.includes(clean)) score += 18;
+    if (!clean) continue;
+    if (titleLower.includes(clean)) score += 24;
+    else if (haystack.includes(clean)) score += 16;
   }
 
   // Core keywords & skills overlap
   let keywordHits = 0;
   for (const kw of coreKeywords) {
+    if (GENERIC_TITLE_WORDS.has(kw)) continue;
     if (titleLower.includes(kw)) keywordHits += 2;
     else if (haystack.includes(kw)) keywordHits += 1;
   }
@@ -1015,7 +1313,6 @@ function computeLocalRelevance(
 
   // Work mode preference
   const modeLower = job.workMode.toLowerCase();
-  // Work-mode scoring applies ONLY when the user explicitly selects a mode (never bias "Any" mode)
   const isRemoteJob = modeLower.includes('remote') && !modeLower.includes('hybrid') && !modeLower.includes('on-site');
   if (criteria.workMode === 'remote') {
     score += isRemoteJob ? 12 : -18;
@@ -1032,20 +1329,126 @@ function computeLocalRelevance(
     .filter((l) => l && l !== 'remote' && l !== 'united states' && !/^\d{5}$/.test(l) && !/^\d+\s+/.test(l));
 
   const locLower = job.location.toLowerCase();
+  const matchesCity = cityHints.some((city) => {
+    const cityPart = city.split(',')[0].trim();
+    return cityPart.length >= 3 && locLower.includes(cityPart);
+  });
+  const searchedStates = Array.from(
+    new Set(
+      criteria.locations
+        .map((l) => l.match(/,\s*([A-Z]{2})\b/i)?.[1]?.toLowerCase() ?? '')
+        .filter(Boolean)
+    )
+  );
+  const matchesStateMetro =
+    !matchesCity &&
+    searchedStates.some(
+      (st) =>
+        new RegExp(`\\b${st}\\b`, 'i').test(locLower) ||
+        (st === 'co' && /\b(colorado|denver|aurora|boulder|broomfield|littleton|lakewood|westminster|thornton|arvada|englewood|centennial)\b/i.test(locLower))
+    );
+
   if (
-    cityHints.some((city) => locLower.includes(city)) ||
+    matchesCity ||
     (wantsRemoteLocation && isRemoteJob && isUsOrGlobalLocation(job.location))
   ) {
-    score += 26;
+    score += 24;
+  } else if (matchesStateMetro) {
+    score += 18;
   } else if (isUsOrGlobalLocation(job.location)) {
     score += criteria.workMode === 'remote' ? 6 : 2;
   } else {
-    score -= 22;
+    score -= 26;
   }
 
   // Filter out clearly under-salary roles when disclosed
   if (criteria.minSalary && job.salaryMaxAnnual && job.salaryMaxAnnual < criteria.minSalary * 0.9) {
     return -50;
+  }
+
+  // Generalized Career-Cluster Affinity & Mismatch Guard
+  // Use headline + targetRoles + summary + skills as primary signal so an incidental bullet word
+  // (e.g. "grant audit" or "staff recruiting") never falsely activates Finance or HR clusters.
+  const headlineAndRoles = `${resume.headline || ''} ${(resume.targetRoles || []).join(' ')} ${resume.summary || ''} ${(resume.skills || []).join(' ')}`.toLowerCase();
+  const fullProfileContext = `${headlineAndRoles} ${(resume.rawText || '').slice(0, 2600)}`.toLowerCase();
+  const activeClusters = new Set<string>();
+  for (const cluster of DOMAIN_CLUSTERS) {
+    if (cluster.profilePattern.test(headlineAndRoles)) {
+      activeClusters.add(cluster.id);
+    }
+  }
+  // Fall back to full resume text only if headline/summary/skills were empty or matched no cluster
+  if (activeClusters.size === 0) {
+    for (const cluster of DOMAIN_CLUSTERS) {
+      if (cluster.profilePattern.test(fullProfileContext)) {
+        activeClusters.add(cluster.id);
+      }
+    }
+  }
+
+  if (activeClusters.size > 0) {
+    let matchedActiveTitle = false;
+    let matchedActiveBody = false;
+    let clashedForeignTitle = false;
+
+    for (const cluster of DOMAIN_CLUSTERS) {
+      if (activeClusters.has(cluster.id)) {
+        if (cluster.titleMatchPattern.test(titleLower) || cluster.titleMatchPattern.test(companyLower)) {
+          matchedActiveTitle = true;
+        } else if (cluster.bodyMatchPattern.test(haystack)) {
+          matchedActiveBody = true;
+        }
+      } else if (cluster.exclusiveTitleClash) {
+        if (cluster.exclusiveTitleClash.test(titleLower) || cluster.exclusiveTitleClash.test(companyLower)) {
+          clashedForeignTitle = true;
+        }
+      }
+    }
+
+    if (matchedActiveTitle) {
+      score += 36;
+    } else if (matchedActiveBody) {
+      score += 18;
+    } else {
+      // Penalize neutral off-domain corporate/unrelated roles that share zero context with the candidate's primary field
+      score -= 24;
+    }
+
+    if (clashedForeignTitle && !matchedActiveTitle) {
+      score -= 50;
+    }
+  }
+
+  // Mandatory Licensure Gate (prevents RN / LCSW / MD / CPA / Attorney roles from crowding out unlicensed candidates)
+  for (const gate of LICENSE_GATES) {
+    if (gate.titleRegex.test(titleLower) && !gate.resumeRegex.test(fullProfileContext)) {
+      score -= 45;
+      break;
+    }
+  }
+
+  // Learned user preference signals (boost roles resembling favorites, penalize roles resembling ignored)
+  if (compiledPrefs) {
+    let favBoost = 0;
+    if (compiledPrefs.positiveCompanies.has(companyLower)) {
+      favBoost += 10;
+    }
+    for (const tok of compiledPrefs.positiveTokens) {
+      if (titleLower.includes(tok)) favBoost += 6;
+      else if (haystack.includes(tok)) favBoost += 2;
+      if (favBoost >= 18) break;
+    }
+    score += Math.min(18, favBoost);
+
+    let ignPenalty = 0;
+    if (compiledPrefs.negativeCompanies.has(companyLower)) {
+      ignPenalty += 12;
+    }
+    for (const tok of compiledPrefs.negativeTokens) {
+      if (titleLower.includes(tok)) ignPenalty += 7;
+      if (ignPenalty >= 20) break;
+    }
+    score -= Math.min(20, ignPenalty);
   }
 
   // Freshness boost
@@ -1065,6 +1468,7 @@ export async function fetchLiveFeedJobs(
     signal?: AbortSignal;
     ignoredKeys?: string[];
     ignoredUrls?: string[];
+    preferenceSignals?: PreferenceSignals;
     onUpdate?: (update: {
       currentSite: string;
       statusText: string;
@@ -1085,6 +1489,7 @@ export async function fetchLiveFeedJobs(
   enabledFeeds: string[];
 }> {
   const { signal, onUpdate } = options;
+  const compiledPrefs = compilePreferenceSignals(options.preferenceSignals, criteria);
   const ignoredKeySet = new Set(
     (options.ignoredKeys ?? []).map((k) => k.toLowerCase().trim()).filter(Boolean)
   );
@@ -1160,7 +1565,7 @@ export async function fetchLiveFeedJobs(
     const tStart = Date.now();
     setBoard('LinkedIn', { status: 'searching' });
 
-    const liQueries = queries.slice(0, 2);
+    const liQueries = queries.slice(0, 3);
     const tpr = postedWithinToLinkedInParam(criteria.postedWithin);
     const wtParam =
       criteria.workMode === 'onsite'
@@ -1291,7 +1696,7 @@ export async function fetchLiveFeedJobs(
 
       const govLocation = locParts.city && locParts.state ? `${locParts.city}, ${locParts.state}` : locParts.label;
       const govDistance = String(Math.max(criteria.distanceMiles ?? 25, 10));
-      const govQueries = queries.slice(0, 2);
+      const govQueries = queries.slice(0, 3);
       notify(
         'GovernmentJobs',
         `Querying GovernmentJobs (${govLocation}, within ${govDistance} mi)...`,
@@ -1357,7 +1762,7 @@ export async function fetchLiveFeedJobs(
         : '';
     const biBasePath = modeSegment ? `https://www.builtin.com/jobs/${modeSegment}` : 'https://www.builtin.com/jobs';
     const biModeLabel = modeSegment || 'all work modes';
-    const biQueries = queries.slice(0, 2);
+    const biQueries = queries.slice(0, 3);
 
     notify(
       'Built In',
@@ -1695,6 +2100,10 @@ export async function fetchLiveFeedJobs(
         if ((criteria.workMode === 'onsite' || criteria.workMode === 'hybrid') && !isLocalUsLocation(loc)) {
           continue;
         }
+        // Reject clearly non-US on-site roles (e.g. Germany/Europe) when user searches US locations
+        if (!isRemote && !isUsOrGlobalLocation(loc)) {
+          continue;
+        }
         const dt = formatDateFromValue(item.created_at);
         const tempJob: LiveFeedJob = {
           externalId: String(item.slug ?? item.url ?? ''),
@@ -1786,7 +2195,7 @@ export async function fetchLiveFeedJobs(
   // Enrich full job descriptions for top shortlisted GovernmentJobs & Built In listings
   // before applying hideUndisclosedSalary / final ranking so salary & skills inside full text are captured.
   for (const job of collected) {
-    job.relevanceScore = computeLocalRelevance(job, criteria, resume, coreKeywords);
+    job.relevanceScore = computeLocalRelevance(job, criteria, resume, coreKeywords, compiledPrefs);
   }
   const preRanked = [...collected].sort(
     (a, b) => b.relevanceScore - a.relevanceScore || b.postedTimestamp - a.postedTimestamp
@@ -1820,22 +2229,67 @@ export async function fetchLiveFeedJobs(
   // Score and filter all collected listings locally (including hideUndisclosedSalary after enrichment)
   const scoredAll = collected.map((job) => ({
     ...job,
-    relevanceScore: computeLocalRelevance(job, criteria, resume, coreKeywords),
+    relevanceScore: computeLocalRelevance(job, criteria, resume, coreKeywords, compiledPrefs),
   }));
   const hasDisclosedSalary = (job: LiveFeedJob) =>
     Boolean(job.salaryMaxAnnual || (job.salaryRange && job.salaryRange !== 'Not disclosed'));
-  const filtered = scoredAll
+  const filteredRaw = scoredAll
     .filter((job) => {
       if (job.relevanceScore <= -40) return false;
       if (criteria.hideUndisclosedSalary && !hasDisclosedSalary(job)) return false;
       return true;
     })
     .sort((a, b) => b.relevanceScore - a.relevanceScore || b.postedTimestamp - a.postedTimestamp);
+  // Prefer positive-relevance listings so strongly domain-clashed roles don't crowd the shortlist
+  const positiveMatches = filteredRaw.filter((job) => job.relevanceScore > 10);
+  const filtered = positiveMatches.length >= Math.min(criteria.maxResultsPerRun || 5, 6) ? positiveMatches : filteredRaw;
   const filteredOutCount = scoredAll.length - filtered.length;
 
-  // Shortlist strictly by relevance score and recency with no hardcoded work-mode quota
-  const maxCandidates = Math.min(Math.max((criteria.maxResultsPerRun || 5) * 2, 10), 20);
-  const candidates = filtered.slice(0, maxCandidates);
+  // Shortlist strictly by relevance score and recency, enforcing per-company diversity
+  // and near-duplicate title collapsing (e.g. same employer posting 6 city variants of one role).
+  const maxCandidates = Math.min(Math.max((criteria.maxResultsPerRun || 5) * 2, 12), 18);
+  const candidates: LiveFeedJob[] = [];
+  const companyCounts = new Map<string, number>();
+  const seenCompanyTitleRoots = new Set<string>();
+  const overflow: LiveFeedJob[] = [];
+
+  for (const job of filtered) {
+    const normCompany = job.company
+      .toLowerCase()
+      .replace(/\b(inc|llc|ltd|corp|corporation|services|health|solutions)\b/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim() || job.company.toLowerCase().trim();
+    const titleRoot = job.title
+      .toLowerCase()
+      .replace(/\s*[-–—]\s*[a-z\s]+,\s*[a-z]{2}\b.*$/i, '')
+      .replace(/\s*\(\d{4}[-–]\d{4}[^)]*\)/g, '')
+      .replace(/\s*\[\s*immediate start\s*\]/gi, '')
+      .replace(/\s*[-–—]\s*team\s+\d+.*$/i, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    const dedupKey = `${normCompany}::${titleRoot}`;
+
+    if (seenCompanyTitleRoots.has(dedupKey)) {
+      continue;
+    }
+    const count = companyCounts.get(normCompany) ?? 0;
+    if (count >= 2) {
+      overflow.push(job);
+      continue;
+    }
+    seenCompanyTitleRoots.add(dedupKey);
+    companyCounts.set(normCompany, count + 1);
+    candidates.push(job);
+    if (candidates.length >= maxCandidates) break;
+  }
+
+  // If diversity filtering left fewer than maxCandidates, top up from overflow
+  if (candidates.length < maxCandidates) {
+    for (const job of overflow) {
+      candidates.push(job);
+      if (candidates.length >= maxCandidates) break;
+    }
+  }
 
   return {
     candidates,

@@ -145,6 +145,8 @@ export function ResumeVisualEditor({ value, onChange }: ResumeVisualEditorProps)
       <div className="space-y-2 border-b border-slate-200 dark:border-slate-800 pb-5">
         <input
           type="text"
+          spellCheck={true}
+          autoCorrect="on"
           value={parsed.name}
           onChange={(e) => commit({ ...parsed, name: e.target.value })}
           placeholder="Full Name"
@@ -152,6 +154,8 @@ export function ResumeVisualEditor({ value, onChange }: ResumeVisualEditorProps)
         />
         <input
           type="text"
+          spellCheck={true}
+          autoCorrect="on"
           value={parsed.contact}
           onChange={(e) => commit({ ...parsed, contact: e.target.value })}
           placeholder="Location | Email | LinkedIn | Portfolio"
@@ -166,6 +170,8 @@ export function ResumeVisualEditor({ value, onChange }: ResumeVisualEditorProps)
             <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-1.5">
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={section.heading}
                 onChange={(e) => {
                   const nextSections = parsed.sections.map((sec, idx) =>
@@ -197,6 +203,8 @@ export function ResumeVisualEditor({ value, onChange }: ResumeVisualEditorProps)
                     </span>
                   )}
                   <textarea
+                    spellCheck={true}
+                    autoCorrect="on"
                     rows={item.text.length > 95 ? 2 : 1}
                     value={item.text}
                     onChange={(e) => {

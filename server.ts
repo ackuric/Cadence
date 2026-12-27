@@ -1,8 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import {
   clearOriginalResumePdf,
   getOriginalResumePdfPath,
@@ -16,6 +16,8 @@ import {
   analyzeDescriptionWithGemini,
   analyzeListingUrlWithGemini,
   classifyJobEmailsWithGemini,
+  generateCoverLetterWithGemini,
+  generateInterviewPrepWithGemini,
   isAbortError,
   isSafeHttpUrl,
   parseGeminiError,
@@ -32,6 +34,8 @@ import {
   sendDigestViaGmail,
 } from './server/gmail.ts';
 import {
+  buildCoverLetterDocxBuffer,
+  buildCoverLetterPdfBuffer,
   buildResumeDocxBuffer,
   buildResumePdfBuffer,
   extractTextFromDocxBase64,
@@ -47,11 +51,14 @@ import {
 import { createDefaultTracker, normalizeTracker, todayIsoDate } from './src/lib/tracker.ts';
 import type {
   ApplicationTracker,
+  CoverLetterTone,
+  DigestReport,
   DigestSettings,
   GmailJobUpdate,
   IgnoredJob,
   InterviewEvent,
   JobMatch,
+  PreferenceSignals,
   ResumeProfile,
   SearchCriteria,
   SearchProgressLog,
@@ -60,13 +67,17 @@ import type {
   TrackerLogEntry,
 } from './src/types.ts';
 
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
+
+app.get('/healthz', (_req, res) => {
+  res.status(200).json({ ok: true });
+});
 
 // Production API Rate Limiters (prevent abuse and quota exhaustion)
 const generalLimiter = rateLimit({
@@ -74,6 +85,7 @@ const generalLimiter = rateLimit({
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
   message: { error: 'Too many requests from this IP, please try again later.' },
 });
 
@@ -82,6 +94,7 @@ const searchLimiter = rateLimit({
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
   message: { error: 'Job search rate limit reached. Please wait a moment before running another search.' },
 });
 
@@ -90,6 +103,7 @@ const gmailLimiter = rateLimit({
   max: 15,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
   message: { error: 'Gmail scan rate limit reached. Please wait a minute before scanning again.' },
 });
 
@@ -129,7 +143,12 @@ function mergeJobs(
   return [...fresh, ...existing].slice(0, 100);
 }
 
-// GET full workspace state + SMTP status
+// GET SMTP status only (stateless for Firestore-backed clients)
+app.get('/api/smtp-status', (_req, res) => {
+  res.json({ smtp: getSmtpStatus() });
+});
+
+// GET full workspace state + SMTP status (legacy local fallback)
 app.get('/api/workspace', (_req, res) => {
   const workspace = loadWorkspace();
   res.json({ workspace, smtp: getSmtpStatus() });
@@ -167,6 +186,13 @@ app.post('/api/resume/parse', async (req, res) => {
       fileName: typeof fileName === 'string' ? fileName.slice(0, 200) : null,
     });
 
+    // Stateless mode for Firestore-backed per-user clients
+    if (req.body?.stateless) {
+      parsedProfile.hasOriginalPdf = false;
+      res.json({ profile: parsedProfile, smtp: getSmtpStatus() });
+      return;
+    }
+
     const workspace = loadWorkspace();
     if (typeof pdfBase64 === 'string' && pdfBase64.length > 0) {
       saveOriginalResumePdf(pdfBase64);
@@ -189,7 +215,7 @@ app.post('/api/resume/parse', async (req, res) => {
       workspace.criteria.locations = [parsedProfile.location, 'Remote'];
     }
     saveWorkspace(workspace);
-    res.json({ workspace, smtp: getSmtpStatus() });
+    res.json({ workspace, profile: parsedProfile, smtp: getSmtpStatus() });
   } catch (err) {
     res.status(500).json({ error: formatAiError(err) });
   }
@@ -465,10 +491,25 @@ app.post('/api/jobs/search-stop', (_req, res) => {
   res.json({ stopped: false });
 });
 
-// Stream live job search progress via Server-Sent Events (1 single Gemini call)
+// Stream live job search progress via Server-Sent Events (stateless when resume & criteria provided)
 app.post('/api/jobs/search-stream', async (req, res) => {
-  const workspace = loadWorkspace();
-  if (!workspace.resume.rawText.trim()) {
+  const body = (req.body ?? {}) as {
+    resume?: ResumeProfile;
+    criteria?: SearchCriteria;
+    ignoredJobs?: IgnoredJob[];
+    preferenceSignals?: PreferenceSignals;
+    stateless?: boolean;
+  };
+  const isStateless = Boolean(body.stateless || (body.resume && body.criteria));
+  const fallbackWorkspace = isStateless ? null : loadWorkspace();
+  const activeResume = body.resume ?? fallbackWorkspace!.resume;
+  const activeCriteria = body.criteria ?? fallbackWorkspace!.criteria;
+  const activeIgnored = Array.isArray(body.ignoredJobs)
+    ? body.ignoredJobs
+    : fallbackWorkspace?.ignoredJobs ?? [];
+  const preferenceSignals = body.preferenceSignals;
+
+  if (!activeResume?.rawText?.trim()) {
     res.status(400).json({
       error: 'Upload or paste your master resume first so Cadence can match listings to your background.',
     });
@@ -490,7 +531,7 @@ app.post('/api/jobs/search-stream', async (req, res) => {
 
   let clientClosed = false;
   const startedAt = Date.now();
-  const liveFeeds = normalizeEnabledFeeds(workspace.criteria.jobBoards);
+  const liveFeeds = normalizeEnabledFeeds(activeCriteria.jobBoards);
 
   const logs: SearchProgressLog[] = [];
   let progressState: SearchProgressState = {
@@ -552,9 +593,10 @@ app.post('/api/jobs/search-stream', async (req, res) => {
   sendSse('progress', progressState);
 
   try {
-    const searchResult = await searchJobsWithGeminiStream(workspace.resume, workspace.criteria, {
+    const searchResult = await searchJobsWithGeminiStream(activeResume, activeCriteria, {
       signal: abortController.signal,
-      ignoredJobs: workspace.ignoredJobs ?? [],
+      ignoredJobs: activeIgnored,
+      preferenceSignals,
       onProgress: (ev) => {
         if (ev.logMessage) {
           pushLog(ev.logMessage, ev.logTone ?? 'info');
@@ -589,14 +631,17 @@ app.post('/api/jobs/search-stream', async (req, res) => {
       return;
     }
 
-    const latestWorkspace = loadWorkspace();
-    latestWorkspace.jobs = mergeJobs(
-      latestWorkspace.jobs,
-      searchResult.jobs,
-      latestWorkspace.ignoredJobs ?? []
-    );
-    latestWorkspace.lastSearchAt = new Date().toISOString();
-    saveWorkspace(latestWorkspace);
+    let latestWorkspace = null;
+    if (!isStateless) {
+      latestWorkspace = loadWorkspace();
+      latestWorkspace.jobs = mergeJobs(
+        latestWorkspace.jobs,
+        searchResult.jobs,
+        latestWorkspace.ignoredJobs ?? []
+      );
+      latestWorkspace.lastSearchAt = new Date().toISOString();
+      saveWorkspace(latestWorkspace);
+    }
 
     pushLog(
       `Saved ${searchResult.jobs.length} match(es) from ${searchResult.sourcesCount} live posting(s).`,
@@ -620,6 +665,7 @@ app.post('/api/jobs/search-stream', async (req, res) => {
 
     sendSse('done', {
       workspace: latestWorkspace,
+      jobs: searchResult.jobs,
       smtp: getSmtpStatus(),
       addedCount: searchResult.jobs.length,
       sourcesCount: searchResult.sourcesCount,
@@ -675,23 +721,27 @@ app.post('/api/jobs/search-stream', async (req, res) => {
   }
 });
 
-// Analyze a single user-supplied job URL
+// Analyze a single user-supplied job URL (stateless when resume is provided)
 app.post('/api/jobs/analyze-url', async (req, res) => {
   try {
-    const { url } = req.body ?? {};
+    const { url, resume, stateless } = req.body ?? {};
     if (typeof url !== 'string' || !isSafeHttpUrl(url.trim())) {
       res.status(400).json({ error: 'Please provide a valid public http(s) job listing URL.' });
       return;
     }
-    const workspace = loadWorkspace();
-    if (!workspace.resume.rawText.trim()) {
+    const useStateless = Boolean(stateless || resume);
+    const workspace = useStateless ? null : loadWorkspace();
+    const activeResume = (resume as ResumeProfile | undefined) ?? workspace!.resume;
+    if (!activeResume?.rawText?.trim()) {
       res.status(400).json({ error: 'Add your master resume before analyzing a job listing.' });
       return;
     }
 
-    const job = await analyzeListingUrlWithGemini(workspace.resume, url.trim());
-    workspace.jobs = [job, ...workspace.jobs].slice(0, 100);
-    saveWorkspace(workspace);
+    const job = await analyzeListingUrlWithGemini(activeResume, url.trim());
+    if (workspace) {
+      workspace.jobs = [job, ...workspace.jobs].slice(0, 100);
+      saveWorkspace(workspace);
+    }
 
     res.json({ workspace, job, smtp: getSmtpStatus() });
   } catch (err) {
@@ -699,10 +749,10 @@ app.post('/api/jobs/analyze-url', async (req, res) => {
   }
 });
 
-// Analyze a pasted job description (fallback when job boards block direct URL reading)
+// Analyze a pasted job description (stateless when resume is provided)
 app.post('/api/jobs/analyze-text', async (req, res) => {
   try {
-    const { rawDescription, listingUrl, titleHint, companyHint } = req.body ?? {};
+    const { rawDescription, listingUrl, titleHint, companyHint, resume, stateless } = req.body ?? {};
     if (typeof rawDescription !== 'string' || rawDescription.trim().length < 40) {
       res.status(400).json({
         error: 'Please paste the full job description (at least 40 characters).',
@@ -713,22 +763,127 @@ app.post('/api/jobs/analyze-text', async (req, res) => {
       res.status(400).json({ error: 'Job description is too long (max 40,000 characters).' });
       return;
     }
-    const workspace = loadWorkspace();
-    if (!workspace.resume.rawText.trim()) {
+    const useStateless = Boolean(stateless || resume);
+    const workspace = useStateless ? null : loadWorkspace();
+    const activeResume = (resume as ResumeProfile | undefined) ?? workspace!.resume;
+    if (!activeResume?.rawText?.trim()) {
       res.status(400).json({ error: 'Add your master resume before analyzing a job description.' });
       return;
     }
 
-    const job = await analyzeDescriptionWithGemini(workspace.resume, {
+    const job = await analyzeDescriptionWithGemini(activeResume, {
       rawDescription: rawDescription.trim(),
       listingUrl: typeof listingUrl === 'string' ? listingUrl.trim() : undefined,
       titleHint: typeof titleHint === 'string' ? titleHint.trim().slice(0, 140) : undefined,
       companyHint: typeof companyHint === 'string' ? companyHint.trim().slice(0, 140) : undefined,
     });
-    workspace.jobs = [job, ...workspace.jobs].slice(0, 100);
-    saveWorkspace(workspace);
+    if (workspace) {
+      workspace.jobs = [job, ...workspace.jobs].slice(0, 100);
+      saveWorkspace(workspace);
+    }
 
     res.json({ workspace, job, smtp: getSmtpStatus() });
+  } catch (err) {
+    res.status(500).json({ error: formatAiError(err) });
+  }
+});
+
+// Stateless AI endpoints for Firestore-backed clients: Tailor Resume, Cover Letter, Interview Prep
+app.post('/api/jobs/tailor', async (req, res) => {
+  try {
+    const { resume, job } = (req.body ?? {}) as { resume?: ResumeProfile; job?: JobMatch };
+    if (!resume?.rawText?.trim() || !job?.title) {
+      res.status(400).json({ error: 'Provide both your master resume and a target job.' });
+      return;
+    }
+    const tailoredResume = await tailorResumeWithGemini(resume, job);
+    res.json({ tailoredResume, smtp: getSmtpStatus() });
+  } catch (err) {
+    res.status(500).json({ error: formatAiError(err) });
+  }
+});
+
+app.post('/api/jobs/cover-letter', async (req, res) => {
+  try {
+    const { resume, job, tone } = (req.body ?? {}) as {
+      resume?: ResumeProfile;
+      job?: JobMatch;
+      tone?: CoverLetterTone;
+    };
+    if (!resume?.rawText?.trim() || !job?.title) {
+      res.status(400).json({ error: 'Provide both your master resume and a target job.' });
+      return;
+    }
+    const safeTone: CoverLetterTone = ['professional', 'warm', 'concise', 'executive'].includes(
+      String(tone)
+    )
+      ? (tone as CoverLetterTone)
+      : 'professional';
+    const coverLetter = await generateCoverLetterWithGemini(resume, job, safeTone);
+    res.json({ coverLetter, smtp: getSmtpStatus() });
+  } catch (err) {
+    res.status(500).json({ error: formatAiError(err) });
+  }
+});
+
+app.post('/api/jobs/cover-letter/export', async (req, res) => {
+  try {
+    const { body, format, fileName, candidateName, candidateContact, subjectLine } = req.body ?? {};
+    if (typeof body !== 'string' || !body.trim()) {
+      res.status(400).json({ error: 'Cover letter text is empty.' });
+      return;
+    }
+    if (body.length > 20000) {
+      res.status(400).json({ error: 'Cover letter text exceeds maximum export length.' });
+      return;
+    }
+    if (format !== 'docx' && format !== 'pdf') {
+      res.status(400).json({ error: 'Export format must be "docx" or "pdf".' });
+      return;
+    }
+    const safeName = typeof candidateName === 'string' && candidateName.trim() ? candidateName.trim() : 'Candidate';
+    const baseFile = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : `${safeName}-cover-letter`;
+    const downloadName = sanitizeExportFilename(baseFile, format);
+
+    if (format === 'docx') {
+      const buffer = await buildCoverLetterDocxBuffer({
+        body,
+        candidateName: safeName,
+        candidateContact: typeof candidateContact === 'string' ? candidateContact : '',
+        subjectLine: typeof subjectLine === 'string' ? subjectLine : '',
+      });
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.send(buffer);
+      return;
+    }
+
+    const pdfBuffer = await buildCoverLetterPdfBuffer({
+      body,
+      candidateName: safeName,
+      candidateContact: typeof candidateContact === 'string' ? candidateContact : '',
+      subjectLine: typeof subjectLine === 'string' ? subjectLine : '',
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to export cover letter' });
+  }
+});
+
+app.post('/api/jobs/interview-prep', async (req, res) => {
+  try {
+    const { resume, job } = (req.body ?? {}) as { resume?: ResumeProfile; job?: JobMatch };
+    if (!resume?.rawText?.trim() || !job?.title) {
+      res.status(400).json({ error: 'Provide both your master resume and a target job.' });
+      return;
+    }
+    const interviewPrep = await generateInterviewPrepWithGemini(resume, job);
+    res.json({ interviewPrep, smtp: getSmtpStatus() });
   } catch (err) {
     res.status(500).json({ error: formatAiError(err) });
   }
@@ -1186,7 +1341,76 @@ app.get('/api/digest/:id/eml', (req, res) => {
   res.send(eml);
 });
 
-// Send a digest report through the signed-in user's connected Gmail account (Bearer token required)
+// Stateless digest generation (and optional SMTP delivery) for Firestore-backed clients
+app.post('/api/digest/generate', async (req, res) => {
+  try {
+    const {
+      resume,
+      criteria,
+      jobs = [],
+      ignoredJobs = [],
+      preferenceSignals,
+      digestSettings,
+      refreshJobs = false,
+    } = (req.body ?? {}) as {
+      resume?: ResumeProfile;
+      criteria?: SearchCriteria;
+      jobs?: JobMatch[];
+      ignoredJobs?: IgnoredJob[];
+      preferenceSignals?: PreferenceSignals;
+      digestSettings?: DigestSettings;
+      refreshJobs?: boolean;
+    };
+
+    if (!resume || !digestSettings) {
+      res.status(400).json({ error: 'Missing resume or digest settings.' });
+      return;
+    }
+
+    let workingJobs = Array.isArray(jobs) ? [...jobs] : [];
+    let newJobs: JobMatch[] = [];
+    if (refreshJobs && resume.rawText.trim() && criteria) {
+      const searchResult = await searchJobsWithGemini(resume, criteria, {
+        ignoredJobs,
+        preferenceSignals,
+      });
+      newJobs = searchResult.jobs;
+      workingJobs = mergeJobs(workingJobs, newJobs, ignoredJobs);
+    }
+
+    const { dateStr } = getZonedDateParts(new Date(), digestSettings.timezone);
+    const draftReport = buildDigestReport({
+      resume,
+      jobs: workingJobs,
+      settings: digestSettings,
+      trigger: 'manual',
+      scheduledForDate: dateStr,
+    });
+    const finalReport = await deliverDigestIfSmtpConfigured(draftReport, digestSettings);
+    res.json({ report: finalReport, newJobs, smtp: getSmtpStatus() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate digest' });
+  }
+});
+
+// Stateless .eml download for any Firestore-backed digest report
+app.post('/api/digest/eml', (req, res) => {
+  const { report, senderDisplayName } = (req.body ?? {}) as {
+    report?: DigestReport;
+    senderDisplayName?: string;
+  };
+  if (!report || !report.subject) {
+    res.status(400).json({ error: 'Digest report payload is required.' });
+    return;
+  }
+  const eml = buildDigestEml(report, senderDisplayName || 'Cadence Daily Job Scout');
+  const safeFile = `cadence-digest-${(report.scheduledForDate || 'report').replace(/[^0-9-]/g, '')}.eml`;
+  res.setHeader('Content-Type', 'message/rfc822; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeFile}"`);
+  res.send(eml);
+});
+
+// Send a digest report through the signed-in user's connected Gmail account (supports stateless Firestore payloads)
 app.post('/api/gmail/send-digest', async (req, res) => {
   try {
     const accessToken = extractBearerToken(req.headers.authorization);
@@ -1195,13 +1419,28 @@ app.post('/api/gmail/send-digest', async (req, res) => {
       return;
     }
 
-    const { digestId, refreshJobs, recipientEmail } = req.body ?? {};
-    const workspace = loadWorkspace();
+    const {
+      digestId,
+      refreshJobs,
+      recipientEmail,
+      report: incomingReport,
+      resume,
+      criteria,
+      jobs,
+      ignoredJobs,
+      preferenceSignals,
+      digestSettings,
+      stateless,
+    } = req.body ?? {};
+
+    const useStateless = Boolean(stateless || incomingReport || digestSettings);
+    const workspace = useStateless ? null : loadWorkspace();
+    const activeSettings: DigestSettings = digestSettings ?? workspace!.digestSettings;
 
     const targetRecipient =
       typeof recipientEmail === 'string' && recipientEmail.trim()
         ? recipientEmail.trim()
-        : workspace.digestSettings.recipientEmail.trim();
+        : (activeSettings.recipientEmail || '').trim();
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetRecipient)) {
       res.status(400).json({ error: 'Enter a valid recipient email address before sending.' });
@@ -1209,28 +1448,41 @@ app.post('/api/gmail/send-digest', async (req, res) => {
     }
 
     let reportIdx = -1;
-    let reportToSend = null;
+    let reportToSend: DigestReport | null = null;
+    let newJobs: JobMatch[] = [];
 
-    if (typeof digestId === 'string' && digestId.trim()) {
-      reportIdx = workspace.digests.findIndex((d) => d.id === digestId);
+    if (incomingReport) {
+      reportToSend = { ...(incomingReport as DigestReport), recipientEmail: targetRecipient };
+    } else if (!useStateless && typeof digestId === 'string' && digestId.trim()) {
+      reportIdx = workspace!.digests.findIndex((d) => d.id === digestId);
       if (reportIdx === -1) {
         res.status(404).json({ error: 'Digest report not found.' });
         return;
       }
-      reportToSend = { ...workspace.digests[reportIdx], recipientEmail: targetRecipient };
+      reportToSend = { ...workspace!.digests[reportIdx], recipientEmail: targetRecipient };
     } else {
-      if (refreshJobs && workspace.resume.rawText.trim()) {
-        const searchResult = await searchJobsWithGemini(workspace.resume, workspace.criteria, {
-          ignoredJobs: workspace.ignoredJobs ?? [],
+      const activeResume: ResumeProfile = resume ?? workspace!.resume;
+      const activeCriteria: SearchCriteria = criteria ?? workspace!.criteria;
+      const activeIgnored: IgnoredJob[] = ignoredJobs ?? workspace?.ignoredJobs ?? [];
+      let workingJobs: JobMatch[] = Array.isArray(jobs) ? [...jobs] : workspace?.jobs ?? [];
+
+      if (refreshJobs && activeResume?.rawText?.trim()) {
+        const searchResult = await searchJobsWithGemini(activeResume, activeCriteria, {
+          ignoredJobs: activeIgnored,
+          preferenceSignals,
         });
-        workspace.jobs = mergeJobs(workspace.jobs, searchResult.jobs, workspace.ignoredJobs ?? []);
-        workspace.lastSearchAt = new Date().toISOString();
+        newJobs = searchResult.jobs;
+        workingJobs = mergeJobs(workingJobs, newJobs, activeIgnored);
+        if (workspace) {
+          workspace.jobs = workingJobs;
+          workspace.lastSearchAt = new Date().toISOString();
+        }
       }
-      const { dateStr } = getZonedDateParts(new Date(), workspace.digestSettings.timezone);
+      const { dateStr } = getZonedDateParts(new Date(), activeSettings.timezone);
       reportToSend = buildDigestReport({
-        resume: workspace.resume,
-        jobs: workspace.jobs,
-        settings: { ...workspace.digestSettings, recipientEmail: targetRecipient },
+        resume: activeResume,
+        jobs: workingJobs,
+        settings: { ...activeSettings, recipientEmail: targetRecipient },
         trigger: 'manual',
         scheduledForDate: dateStr,
       });
@@ -1239,29 +1491,30 @@ app.post('/api/gmail/send-digest', async (req, res) => {
     const sent = await sendDigestViaGmail({
       accessToken,
       report: reportToSend,
-      senderDisplayName: workspace.digestSettings.senderDisplayName,
+      senderDisplayName: activeSettings.senderDisplayName,
       recipientEmail: targetRecipient,
     });
 
-    const finalized = {
+    const finalized: DigestReport = {
       ...reportToSend,
       recipientEmail: targetRecipient,
-      deliveryStatus: 'sent_gmail' as const,
+      deliveryStatus: 'sent_gmail',
       deliveryNote: `Sent from ${sent.senderEmail || 'your connected Gmail'} to ${targetRecipient} via Gmail.`,
     };
 
-    if (reportIdx >= 0) {
-      workspace.digests[reportIdx] = finalized;
-    } else {
-      workspace.digests = [finalized, ...workspace.digests].slice(0, 30);
+    if (workspace) {
+      if (reportIdx >= 0) {
+        workspace.digests[reportIdx] = finalized;
+      } else {
+        workspace.digests = [finalized, ...workspace.digests].slice(0, 30);
+      }
+      if (!workspace.digestSettings.recipientEmail.trim()) {
+        workspace.digestSettings.recipientEmail = targetRecipient;
+      }
+      saveWorkspace(workspace);
     }
 
-    if (!workspace.digestSettings.recipientEmail.trim()) {
-      workspace.digestSettings.recipientEmail = targetRecipient;
-    }
-
-    saveWorkspace(workspace);
-    res.json({ workspace, report: finalized, smtp: getSmtpStatus() });
+    res.json({ workspace, report: finalized, newJobs, smtp: getSmtpStatus() });
   } catch (err) {
     if (err instanceof GmailApiError) {
       res.status(err.status === 401 ? 401 : err.status >= 400 && err.status < 500 ? err.status : 500).json({
@@ -1288,9 +1541,16 @@ app.post('/api/gmail/scan-replies', async (req, res) => {
 
     const rawDays = Number(req.body?.daysBack ?? 30);
     const queryDays = Number.isFinite(rawDays) ? Math.min(90, Math.max(1, Math.round(rawDays))) : 30;
-    const workspace = loadWorkspace();
+    const bodyJobs = Array.isArray(req.body?.jobs) ? (req.body.jobs as JobMatch[]) : null;
+    const bodySynced = Array.isArray(req.body?.syncedGmailMessageIds)
+      ? (req.body.syncedGmailMessageIds as string[])
+      : null;
 
-    const companyNames = workspace.jobs
+    const fallbackWorkspace = bodyJobs ? null : loadWorkspace();
+    const activeJobs = bodyJobs ?? fallbackWorkspace!.jobs;
+    const syncedList = bodySynced ?? fallbackWorkspace?.syncedGmailMessageIds ?? [];
+
+    const companyNames = activeJobs
       .filter((j) => j.status !== 'dismissed')
       .map((j) => j.company)
       .filter(Boolean);
@@ -1300,8 +1560,8 @@ app.post('/api/gmail/scan-replies', async (req, res) => {
       companyNames,
     });
 
-    const syncedSet = new Set(workspace.syncedGmailMessageIds ?? []);
-    const updates = await classifyJobEmailsWithGemini(messages, workspace.jobs, syncedSet);
+    const syncedSet = new Set(syncedList);
+    const updates = await classifyJobEmailsWithGemini(messages, activeJobs, syncedSet);
 
     res.json({
       updates,
@@ -1565,12 +1825,21 @@ async function runScheduledDigestCheck(): Promise<void> {
   }
 }
 
-setInterval(() => {
-  void runScheduledDigestCheck();
-}, 30_000);
+if (getSmtpStatus().configured) {
+  setInterval(() => {
+    void runScheduledDigestCheck();
+  }, 30_000);
+}
 
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.resolve(distDir, 'index.html');
+  const useViteDevMiddleware =
+    process.env.NODE_ENV === 'development' ||
+    (process.env.NODE_ENV !== 'production' && !fs.existsSync(distIndex));
+
+  if (useViteDevMiddleware) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
@@ -1596,16 +1865,24 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      res.sendFile(distIndex);
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Cadence server listening on http://localhost:${PORT}`);
+    console.log(
+      `Cadence server listening on http://0.0.0.0:${PORT} (${useViteDevMiddleware ? 'dev' : 'production'})`
+    );
   });
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

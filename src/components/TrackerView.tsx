@@ -695,6 +695,8 @@ export function TrackerView({
                     </label>
                     <input
                       type="text"
+                      spellCheck={true}
+                      autoCorrect="on"
                       value={contactName}
                       onChange={(e) => setContactName(e.target.value)}
                       placeholder="e.g., Dana Kim"
@@ -722,6 +724,8 @@ export function TrackerView({
                   </label>
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={resumeSnapshotLabel}
                     onChange={(e) => setResumeSnapshotLabel(e.target.value)}
                     placeholder="e.g., resume-acme-senior-eng-tailored.pdf"
@@ -734,6 +738,8 @@ export function TrackerView({
                     Application Notes / Compensation Details
                   </label>
                   <textarea
+                    spellCheck={true}
+                    autoCorrect="on"
                     rows={3}
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
@@ -815,6 +821,8 @@ export function TrackerView({
                 <form onSubmit={handleAddInterview} className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={roundInput}
                     onChange={(e) => setRoundInput(e.target.value)}
                     placeholder="Round name (e.g., Technical Screen)"
@@ -839,6 +847,8 @@ export function TrackerView({
                   </select>
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={interviewerInput}
                     onChange={(e) => setInterviewerInput(e.target.value)}
                     placeholder="Interviewer(s)"
@@ -846,6 +856,8 @@ export function TrackerView({
                   />
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={interviewNotesInput}
                     onChange={(e) => setInterviewNotesInput(e.target.value)}
                     placeholder="Prep topics, meeting link, or questions..."
@@ -890,6 +902,8 @@ export function TrackerView({
                   />
                   <input
                     type="text"
+                    spellCheck={true}
+                    autoCorrect="on"
                     value={logSummary}
                     onChange={(e) => setLogSummary(e.target.value)}
                     placeholder="What happened? e.g., Recruiter emailed to schedule screen"

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
   Clock,
@@ -11,6 +11,7 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
+import { downloadDigestEml } from '../lib/api.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 import type { DigestReport, DigestSettings, SmtpStatus } from '../types.ts';
 
@@ -128,16 +129,80 @@ export function DigestView({
     if (sendTimes.length >= 6) return;
     const candidates = ['20:00', '12:00', '18:00', '08:00', '09:00', '15:00', '21:00'];
     const next = candidates.find((c) => !sendTimes.includes(c)) ?? '17:00';
-    setSendTimes((prev) => [...prev, next]);
+    const nextTimes = [...sendTimes, next];
+    setSendTimes(nextTimes);
+    scheduleAutoSave({ sendTimes: normalizeTimes(nextTimes) });
   };
 
   const handleChangeSendTime = (idx: number, val: string) => {
-    setSendTimes((prev) => prev.map((t, i) => (i === idx ? val : t)));
+    const nextTimes = sendTimes.map((t, i) => (i === idx ? val : t));
+    setSendTimes(nextTimes);
+    scheduleAutoSave({ sendTimes: normalizeTimes(nextTimes) });
   };
 
   const handleRemoveSendTime = (idx: number) => {
     if (sendTimes.length <= 1) return;
-    setSendTimes((prev) => prev.filter((_, i) => i !== idx));
+    const nextTimes = sendTimes.filter((_, i) => i !== idx);
+    setSendTimes(nextTimes);
+    scheduleAutoSave({ sendTimes: normalizeTimes(nextTimes) });
+  };
+
+  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSyncedRef = useRef<string>(
+    JSON.stringify({
+      enabled: settings.enabled,
+      recipientEmail: settings.recipientEmail,
+      senderDisplayName: settings.senderDisplayName,
+      sendTimes: settings.sendTimes ?? [settings.sendTime || '08:00'],
+      timezone: settings.timezone,
+      minMatchScore: settings.minMatchScore,
+      maxJobsPerReport: settings.maxJobsPerReport,
+      includeTailoringNotes: settings.includeTailoringNotes,
+      autoRunSearchBeforeDigest: settings.autoRunSearchBeforeDigest,
+    })
+  );
+
+  const persistSettings = async (payload: Partial<DigestSettings>) => {
+    setSaveState('saving');
+    setError(null);
+    try {
+      await onSaveSettings(payload);
+      setSaveState('saved');
+    } catch (err) {
+      setSaveState('error');
+      setError(err instanceof Error ? err.message : 'Failed to auto-save schedule.');
+    }
+  };
+
+  const scheduleAutoSave = (patch: Partial<DigestSettings>) => {
+    const nextSettings = {
+      enabled,
+      recipientEmail: recipientEmail.trim(),
+      senderDisplayName: senderDisplayName.trim() || 'Cadence Daily Job Scout',
+      sendTimes: normalizeTimes(sendTimes),
+      timezone,
+      minMatchScore,
+      maxJobsPerReport,
+      includeTailoringNotes,
+      autoRunSearchBeforeDigest,
+      ...patch,
+    };
+    const key = JSON.stringify(nextSettings);
+    if (key === lastSyncedRef.current) return;
+    lastSyncedRef.current = key;
+
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setSaveState('saving');
+    saveTimerRef.current = setTimeout(() => {
+      void persistSettings({
+        ...nextSettings,
+        sendTime: nextSettings.sendTimes[0] || '08:00',
+      });
+    }, 450);
   };
 
   const handleSave = async () => {
@@ -150,12 +215,16 @@ export function DigestView({
       setError('Add at least one valid send time.');
       return;
     }
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     setIsSaving(true);
     setError(null);
     setNotice(null);
     try {
       setSendTimes(cleanTimes);
-      await onSaveSettings({
+      const payload = {
         enabled,
         recipientEmail: recipientEmail.trim(),
         senderDisplayName: senderDisplayName.trim() || 'Cadence Daily Job Scout',
@@ -166,7 +235,10 @@ export function DigestView({
         maxJobsPerReport,
         includeTailoringNotes,
         autoRunSearchBeforeDigest,
-      });
+      };
+      lastSyncedRef.current = JSON.stringify(payload);
+      await onSaveSettings(payload);
+      setSaveState('saved');
       setNotice(
         enabled
           ? `Digest scheduled ${cleanTimes.length === 1 ? 'daily' : `${cleanTimes.length}× daily`} at ${cleanTimes.join(', ')} (${timezone}) to ${recipientEmail.trim()}.`
@@ -316,16 +388,22 @@ export function DigestView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={isSaving || isSending || isSendingGmail}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-            Save
-          </button>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+            {saveState === 'saving' ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+                Saving schedule...
+              </>
+            ) : saveState === 'error' ? (
+              <span className="text-red-600 dark:text-red-400">Save failed</span>
+            ) : (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                Auto-saved
+              </>
+            )}
+          </span>
           <button
             type="button"
             onClick={() => void handleGenerateNow()}
@@ -333,7 +411,11 @@ export function DigestView({
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />}
-            {isSending ? 'Compiling...' : 'Preview Draft'}
+            {isSending
+              ? 'Generating...'
+              : smtp.configured
+                ? 'Send Digest Now'
+                : 'Generate Report'}
           </button>
           <button
             type="button"
@@ -373,8 +455,12 @@ export function DigestView({
                 <input
                   type="checkbox"
                   checked={enabled}
-                  onChange={(e) => setEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600"
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setEnabled(checked);
+                    scheduleAutoSave({ enabled: checked });
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 cursor-pointer"
                 />
                 <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                   {enabled ? 'Active' : 'Paused'}
@@ -390,7 +476,11 @@ export function DigestView({
                 <input
                   type="email"
                   value={recipientEmail}
-                  onChange={(e) => setRecipientEmail(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setRecipientEmail(val);
+                    scheduleAutoSave({ recipientEmail: val.trim() });
+                  }}
                   placeholder="e.g., your-job-search-account@gmail.com"
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                 />
@@ -442,7 +532,11 @@ export function DigestView({
                 </label>
                 <select
                   value={timezone}
-                  onChange={(e) => setTimezone(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTimezone(val);
+                    scheduleAutoSave({ timezone: val });
+                  }}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
                 >
                   {timezoneOptions.map((tz) => (
@@ -459,8 +553,14 @@ export function DigestView({
                 </label>
                 <input
                   type="text"
+                  spellCheck={true}
+                  autoCorrect="on"
                   value={senderDisplayName}
-                  onChange={(e) => setSenderDisplayName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSenderDisplayName(val);
+                    scheduleAutoSave({ senderDisplayName: val.trim() });
+                  }}
                   placeholder="Cadence Daily Job Scout"
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                 />
@@ -480,8 +580,12 @@ export function DigestView({
                     max={95}
                     step={5}
                     value={minMatchScore}
-                    onChange={(e) => setMinMatchScore(Number(e.target.value))}
-                    className="w-full accent-blue-700 dark:accent-blue-500"
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setMinMatchScore(val);
+                      scheduleAutoSave({ minMatchScore: val });
+                    }}
+                    className="w-full accent-blue-700 dark:accent-blue-500 cursor-pointer"
                   />
                 </div>
 
@@ -497,8 +601,12 @@ export function DigestView({
                     min={3}
                     max={15}
                     value={maxJobsPerReport}
-                    onChange={(e) => setMaxJobsPerReport(Number(e.target.value))}
-                    className="w-full accent-blue-700 dark:accent-blue-500"
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setMaxJobsPerReport(val);
+                      scheduleAutoSave({ maxJobsPerReport: val });
+                    }}
+                    className="w-full accent-blue-700 dark:accent-blue-500 cursor-pointer"
                   />
                 </div>
               </div>
@@ -508,8 +616,12 @@ export function DigestView({
                   <input
                     type="checkbox"
                     checked={autoRunSearchBeforeDigest}
-                    onChange={(e) => setAutoRunSearchBeforeDigest(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600"
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setAutoRunSearchBeforeDigest(val);
+                      scheduleAutoSave({ autoRunSearchBeforeDigest: val });
+                    }}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 cursor-pointer"
                   />
                   <span className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
                     Automatically run a fresh job board scout before compiling each scheduled daily report.
@@ -520,8 +632,12 @@ export function DigestView({
                   <input
                     type="checkbox"
                     checked={includeTailoringNotes}
-                    onChange={(e) => setIncludeTailoringNotes(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600"
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setIncludeTailoringNotes(val);
+                      scheduleAutoSave({ includeTailoringNotes: val });
+                    }}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 cursor-pointer"
                   />
                   <span className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
                     Include optional resume tailoring tips in the summary (tailored drafts are never sent without your review).
@@ -537,7 +653,7 @@ export function DigestView({
                     className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 disabled:opacity-50"
                   />
                   <span className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
-                    Also run a fresh job scan when clicking &ldquo;{smtp.configured ? 'Send Digest Now' : 'Generate Report Now'}&rdquo;.
+                    Also run a fresh job scan when clicking &ldquo;{smtp.configured ? 'Send Digest Now' : 'Generate Report'}&rdquo;.
                   </span>
                 </label>
               </div>
@@ -676,13 +792,21 @@ export function DigestView({
                       <Send className="h-3.5 w-3.5" />
                       Send This Report
                     </button>
-                    <a
-                      href={`/api/digest/${encodeURIComponent(selectedDigest.id)}/eml`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void downloadDigestEml(
+                          selectedDigest,
+                          senderDisplayName || 'Cadence Daily Job Scout'
+                        ).catch((err) =>
+                          setError(err instanceof Error ? err.message : 'Failed to download .eml')
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap cursor-pointer"
                     >
                       <Download className="h-3.5 w-3.5" />
                       Download .eml
-                    </a>
+                    </button>
                     <a
                       href={mailtoHref}
                       className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
@@ -719,13 +843,28 @@ export function DigestView({
                 )}
               </>
             ) : (
-              <div className="p-12 text-center space-y-3">
+              <div className="p-12 text-center space-y-4">
                 <Clock className="h-6 w-6 text-slate-400 dark:text-slate-500 mx-auto" />
-                <div className="text-sm font-medium text-slate-800 dark:text-slate-200">No reports generated yet</div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                  Click &ldquo;{smtp.configured ? 'Send Digest Now' : 'Generate Report Now'}&rdquo; to
-                  compile a clean summary of your top matches immediately.
-                </p>
+                <div className="space-y-1.5">
+                  <div className="text-sm font-medium text-slate-800 dark:text-slate-200">No reports generated yet</div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    Click &ldquo;{smtp.configured ? 'Send Digest Now' : 'Generate Report'}&rdquo; to
+                    compile a clean summary of your top matches immediately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateNow()}
+                  disabled={isSending || isSaving || isSendingGmail}
+                  className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-sm font-medium text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {isSending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />}
+                  {isSending
+                    ? 'Generating...'
+                    : smtp.configured
+                      ? 'Send Digest Now'
+                      : 'Generate Report'}
+                </button>
               </div>
             )}
           </section>

@@ -1,23 +1,34 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   Download,
   ExternalLink,
   Eye,
   FileCode2,
   FileText,
+  FolderPlus,
   LayoutList,
   Loader2,
+  Pencil,
   RefreshCw,
   Save,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { exportResumeDocument, fetchPreviewPdfBlob } from '../lib/api.ts';
 import { ResumeVisualEditor } from './ResumeVisualEditor.tsx';
-import type { ResumeProfile } from '../types.ts';
+import type { ResumeProfile, SavedResumeProfile } from '../types.ts';
 
 interface ResumeViewProps {
   resume: ResumeProfile;
+  resumeProfiles: SavedResumeProfile[];
+  activeProfileId: string;
   isParsing: boolean;
+  onSwitchProfile: (profileId: string) => Promise<void>;
+  onCreateProfile: (label: string) => Promise<void>;
+  onRenameProfile: (profileId: string, label: string) => Promise<void>;
+  onDeleteProfile: (profileId: string) => Promise<void>;
   onParseResume: (payload: {
     text?: string;
     pdfBase64?: string;
@@ -54,7 +65,13 @@ B.S. in Computer Science — University of California, Davis`;
 
 export function ResumeView({
   resume,
+  resumeProfiles,
+  activeProfileId,
   isParsing,
+  onSwitchProfile,
+  onCreateProfile,
+  onRenameProfile,
+  onDeleteProfile,
   onParseResume,
   onSaveResume,
   onNavigateToCriteria,
@@ -80,10 +97,21 @@ export function ResumeView({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
 
-  // Sync local form fields when a fresh parse updates resume.updatedAt
-  const [lastSyncedAt, setLastSyncedAt] = useState(resume.updatedAt);
-  if (resume.updatedAt !== lastSyncedAt) {
-    setLastSyncedAt(resume.updatedAt);
+  // Multi-profile management state
+  const [isCreatingProfile, setIsCreatingProfile] = useState(false);
+  const [newProfileLabel, setNewProfileLabel] = useState('');
+  const [isRenamingProfile, setIsRenamingProfile] = useState(false);
+  const [renameLabel, setRenameLabel] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  const activeProfile =
+    resumeProfiles.find((p) => p.id === activeProfileId) ?? resumeProfiles[0] ?? null;
+
+  // Sync local form fields when active profile or updatedAt changes
+  const syncKey = `${activeProfileId}:${resume.updatedAt ?? ''}:${resume.rawText.length}`;
+  const [lastSyncKey, setLastSyncKey] = useState(syncKey);
+  if (syncKey !== lastSyncKey) {
+    setLastSyncKey(syncKey);
     setDraftText(resume.rawText);
     setFullName(resume.fullName);
     setHeadline(resume.headline);
@@ -91,6 +119,8 @@ export function ResumeView({
     setYearsExperience(resume.yearsExperience);
     setSkillsText(resume.skills.join(', '));
     setPdfSource(resume.hasOriginalPdf ? 'original' : 'formatted');
+    setPreviewPdfUrl(null);
+    setIsRenamingProfile(false);
   }
 
   const previewUrlRef = useRef<string | null>(null);
@@ -283,6 +313,55 @@ export function ResumeView({
     }
   };
 
+  const handleCreateProfileSubmit = async () => {
+    const trimmed = newProfileLabel.trim();
+    if (!trimmed) return;
+    setProfileBusy(true);
+    setUploadError(null);
+    setSaveNotice(null);
+    try {
+      await onCreateProfile(trimmed);
+      setNewProfileLabel('');
+      setIsCreatingProfile(false);
+      setSaveNotice(`Created and switched to resume profile "${trimmed}". Upload or paste a resume for this track.`);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to create resume profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleRenameSubmit = async () => {
+    const trimmed = renameLabel.trim();
+    if (!trimmed || !activeProfile) return;
+    setProfileBusy(true);
+    setUploadError(null);
+    try {
+      await onRenameProfile(activeProfile.id, trimmed);
+      setIsRenamingProfile(false);
+      setSaveNotice(`Renamed profile to "${trimmed}".`);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to rename resume profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleDeleteActiveProfile = async () => {
+    if (!activeProfile || resumeProfiles.length <= 1) return;
+    setProfileBusy(true);
+    setUploadError(null);
+    setSaveNotice(null);
+    try {
+      await onDeleteProfile(activeProfile.id);
+      setSaveNotice(`Removed profile "${activeProfile.label}".`);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to delete resume profile.');
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-b border-slate-200 dark:border-slate-800 pb-6">
@@ -291,8 +370,7 @@ export function ResumeView({
             Master Resume &amp; Career Profile
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 max-w-2xl">
-            Your master resume is the canonical source of truth. Cadence uses it to score job listings
-            and as the baseline for every optional tailored draft—never modifying your original file.
+            Maintain one or more tailored career profiles (e.g., Clinical Social Work, Program Director). Cadence scores jobs and generates tailored drafts from whichever profile is active.
           </p>
         </div>
         <div className="flex items-center gap-3 shrink-0">
@@ -324,6 +402,148 @@ export function ResumeView({
           )}
         </div>
       </div>
+
+      {/* Saved Resume Profiles Bar */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mr-1">
+              Saved Profiles
+            </span>
+            {resumeProfiles.map((profile) => {
+              const isActive = profile.id === activeProfileId;
+              return (
+                <button
+                  key={profile.id}
+                  type="button"
+                  disabled={profileBusy}
+                  onClick={() => void onSwitchProfile(profile.id)}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    isActive
+                      ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/70 dark:text-blue-200'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {profile.label}
+                  {profile.rawText.trim() ? '' : ' (Empty)'}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {activeProfile && !isRenamingProfile && (
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => {
+                  setRenameLabel(activeProfile.label);
+                  setIsRenamingProfile(true);
+                  setIsCreatingProfile(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer whitespace-nowrap"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                Rename
+              </button>
+            )}
+            {resumeProfiles.length > 1 && (
+              <button
+                type="button"
+                disabled={profileBusy}
+                onClick={() => void handleDeleteActiveProfile()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:border-red-200 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/40 dark:hover:text-red-300 cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={profileBusy || resumeProfiles.length >= 10}
+              onClick={() => {
+                setIsCreatingProfile((prev) => !prev);
+                setIsRenamingProfile(false);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-xs font-medium text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              New Profile
+            </button>
+          </div>
+        </div>
+
+        {isCreatingProfile && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <input
+              type="text"
+              spellCheck={true}
+              autoCorrect="on"
+              value={newProfileLabel}
+              onChange={(e) => setNewProfileLabel(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleCreateProfileSubmit();
+              }}
+              placeholder="Profile name (e.g., Clinical Social Worker, Program Manager)"
+              className="flex-1 min-w-[220px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={profileBusy || !newProfileLabel.trim()}
+              onClick={() => void handleCreateProfileSubmit()}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 dark:bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Create Profile
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsCreatingProfile(false);
+                setNewProfileLabel('');
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {isRenamingProfile && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <input
+              type="text"
+              spellCheck={true}
+              autoCorrect="on"
+              value={renameLabel}
+              onChange={(e) => setRenameLabel(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRenameSubmit();
+              }}
+              placeholder="Updated profile name"
+              className="flex-1 min-w-[220px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={profileBusy || !renameLabel.trim()}
+              onClick={() => void handleRenameSubmit()}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 dark:bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:hover:bg-blue-500 disabled:opacity-50 cursor-pointer"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Save Name
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsRenamingProfile(false)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Cancel
+            </button>
+          </div>
+        )}
+      </section>
 
       {uploadError && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
@@ -521,6 +741,8 @@ export function ResumeView({
             <ResumeVisualEditor value={draftText} onChange={setDraftText} />
           ) : (
             <textarea
+              spellCheck={true}
+              autoCorrect="on"
               value={draftText}
               onChange={(e) => setDraftText(e.target.value)}
               rows={24}
@@ -584,6 +806,8 @@ export function ResumeView({
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Full Name</label>
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Your name"
@@ -595,6 +819,8 @@ export function ResumeView({
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Professional Headline</label>
               <input
                 type="text"
+                spellCheck={true}
+                autoCorrect="on"
                 value={headline}
                 onChange={(e) => setHeadline(e.target.value)}
                 placeholder="e.g., Senior Full-Stack Engineer · Distributed Systems"
@@ -607,6 +833,8 @@ export function ResumeView({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Location</label>
                 <input
                   type="text"
+                  spellCheck={true}
+                  autoCorrect="on"
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
                   placeholder="City, State"
@@ -617,6 +845,8 @@ export function ResumeView({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">Experience</label>
                 <input
                   type="text"
+                  spellCheck={true}
+                  autoCorrect="on"
                   value={yearsExperience}
                   onChange={(e) => setYearsExperience(e.target.value)}
                   placeholder="e.g., 7+ years"
@@ -630,6 +860,8 @@ export function ResumeView({
                 Core Skills (comma-separated)
               </label>
               <textarea
+                spellCheck={true}
+                autoCorrect="on"
                 value={skillsText}
                 onChange={(e) => setSkillsText(e.target.value)}
                 rows={4}

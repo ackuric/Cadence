@@ -344,6 +344,223 @@ export async function buildResumePdfBuffer(
   });
 }
 
+export async function buildCoverLetterDocxBuffer(params: {
+  body: string;
+  candidateName?: string;
+  candidateContact?: string;
+  subjectLine?: string;
+}): Promise<Buffer> {
+  const safeName = params.candidateName?.trim() || 'Candidate';
+  const safeContact = params.candidateContact?.trim() || '';
+  const paragraphs = params.body
+    .replace(/\r\n/g, '\n')
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const children: Paragraph[] = [
+    new Paragraph({
+      spacing: { after: 60 },
+      children: [
+        new TextRun({
+          text: safeName,
+          bold: true,
+          size: 30,
+          font: 'Calibri',
+          color: '0F172A',
+        }),
+      ],
+    }),
+  ];
+
+  if (safeContact) {
+    children.push(
+      new Paragraph({
+        spacing: { after: 180 },
+        border: {
+          bottom: {
+            style: BorderStyle.SINGLE,
+            size: 6,
+            space: 4,
+            color: 'CBD5E1',
+          },
+        },
+        children: [
+          new TextRun({
+            text: safeContact,
+            size: 19,
+            font: 'Calibri',
+            color: '475569',
+          }),
+        ],
+      })
+    );
+  }
+
+  children.push(
+    new Paragraph({
+      spacing: { before: 120, after: 180 },
+      children: [
+        new TextRun({
+          text: new Date().toLocaleDateString('en-US', {
+            year: 'numeric',
+            month: 'long',
+            day: 'numeric',
+          }),
+          size: 20,
+          font: 'Calibri',
+          color: '475569',
+        }),
+      ],
+    })
+  );
+
+  if (params.subjectLine?.trim()) {
+    children.push(
+      new Paragraph({
+        spacing: { after: 160 },
+        children: [
+          new TextRun({
+            text: `Re: ${params.subjectLine.trim()}`,
+            bold: true,
+            size: 21,
+            font: 'Calibri',
+            color: '1E3A8A',
+          }),
+        ],
+      })
+    );
+  }
+
+  for (const para of paragraphs) {
+    const lines = para.split('\n');
+    children.push(
+      new Paragraph({
+        spacing: { after: 140, line: 276 },
+        children: lines.flatMap((line, idx) =>
+          idx === 0
+            ? [
+                new TextRun({
+                  text: line,
+                  size: 22,
+                  font: 'Calibri',
+                  color: '1E293B',
+                }),
+              ]
+            : [
+                new TextRun({
+                  text: line,
+                  break: 1,
+                  size: 22,
+                  font: 'Calibri',
+                  color: '1E293B',
+                }),
+              ]
+        ),
+      })
+    );
+  }
+
+  const doc = new Document({
+    sections: [
+      {
+        properties: {
+          page: {
+            margin: { top: 1080, right: 1080, bottom: 1080, left: 1080 },
+          },
+        },
+        children,
+      },
+    ],
+  });
+
+  return Buffer.from(await Packer.toBuffer(doc));
+}
+
+export async function buildCoverLetterPdfBuffer(params: {
+  body: string;
+  candidateName?: string;
+  candidateContact?: string;
+  subjectLine?: string;
+}): Promise<Buffer> {
+  const safeName = params.candidateName?.trim() || 'Candidate';
+  const safeContact = params.candidateContact?.trim() || '';
+  const paragraphs = params.body
+    .replace(/\r\n/g, '\n')
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  return new Promise<Buffer>((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: 'LETTER',
+      margins: { top: 64, bottom: 64, left: 68, right: 68 },
+      info: {
+        Title: `${safeName} - Cover Letter`,
+        Author: safeName,
+      },
+    });
+
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const contentWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+
+    doc.font('Helvetica-Bold').fontSize(16).fillColor('#0f172a').text(safeName, { width: contentWidth });
+    if (safeContact) {
+      doc.moveDown(0.15);
+      doc.font('Helvetica').fontSize(9.5).fillColor('#475569').text(safeContact, { width: contentWidth });
+    }
+    const lineY = doc.y + 8;
+    doc
+      .strokeColor('#cbd5e1')
+      .lineWidth(0.75)
+      .moveTo(doc.page.margins.left, lineY)
+      .lineTo(doc.page.margins.left + contentWidth, lineY)
+      .stroke();
+    doc.moveDown(1.1);
+
+    doc
+      .font('Helvetica')
+      .fontSize(10)
+      .fillColor('#475569')
+      .text(
+        new Date().toLocaleDateString('en-US', {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+        }),
+        { width: contentWidth }
+      );
+    doc.moveDown(0.8);
+
+    if (params.subjectLine?.trim()) {
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(10.5)
+        .fillColor('#1e3a8a')
+        .text(`Re: ${params.subjectLine.trim()}`, { width: contentWidth });
+      doc.moveDown(0.8);
+    }
+
+    for (const para of paragraphs) {
+      if (doc.y > doc.page.height - doc.page.margins.bottom - 50) {
+        doc.addPage();
+      }
+      doc
+        .font('Helvetica')
+        .fontSize(10.5)
+        .fillColor('#1e293b')
+        .text(para, { width: contentWidth, lineGap: 3 });
+      doc.moveDown(0.8);
+    }
+
+    doc.end();
+  });
+}
+
 export function sanitizeExportFilename(raw: string, ext: 'docx' | 'pdf' | 'txt'): string {
   const slug = raw
     .toLowerCase()

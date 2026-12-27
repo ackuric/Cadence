@@ -1,0 +1,503 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalStringList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function isOptionalMapList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is map)
+      );
+    }
+
+    function isOptionalMap(data, key) {
+      return !(key in data) || data[key] == null || data[key] is map;
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function parentWorkspaceOwned(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidWorkspace(data, userId) {
+      return data.keys().hasAll(['ownerId', 'criteria', 'digestSettings', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'email',
+          'activeResumeProfileId',
+          'criteria',
+          'digestSettings',
+          'lastSearchAt',
+          'syncedGmailMessageIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isOptionalString(data, 'email', 200) &&
+        (!('activeResumeProfileId' in data) || data.activeResumeProfileId == null || isValidId(data.activeResumeProfileId)) &&
+        data.criteria is map &&
+        data.digestSettings is map &&
+        isOptionalString(data, 'lastSearchAt', 64) &&
+        isOptionalStringList(data, 'syncedGmailMessageIds', 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidResumeProfile(data, userId, resumeId) {
+      return data.keys().hasAll(['ownerId', 'id', 'label', 'rawText', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'label',
+          'fullName',
+          'headline',
+          'email',
+          'location',
+          'yearsExperience',
+          'summary',
+          'skills',
+          'targetRoles',
+          'highlights',
+          'rawText',
+          'fileName',
+          'hasOriginalPdf',
+          'updatedAtIso',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.id == resumeId &&
+        isValidId(data.id) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 100 &&
+        isOptionalString(data, 'fullName', 140) &&
+        isOptionalString(data, 'headline', 200) &&
+        isOptionalString(data, 'email', 160) &&
+        isOptionalString(data, 'location', 140) &&
+        isOptionalString(data, 'yearsExperience', 60) &&
+        isOptionalString(data, 'summary', 2500) &&
+        isOptionalStringList(data, 'skills', 60) &&
+        isOptionalStringList(data, 'targetRoles', 15) &&
+        isOptionalStringList(data, 'highlights', 15) &&
+        data.rawText is string && data.rawText.size() <= 60000 &&
+        isOptionalString(data, 'fileName', 240) &&
+        isOptionalBool(data, 'hasOriginalPdf') &&
+        isOptionalString(data, 'updatedAtIso', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidJobMatch(data, userId, jobId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'id',
+          'title',
+          'company',
+          'matchScore',
+          'status',
+          'submissionPreference',
+          'discoveredAt',
+          'applicationTracker',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'title',
+          'company',
+          'location',
+          'workMode',
+          'salaryRange',
+          'sourcePlatform',
+          'listingUrl',
+          'postedDate',
+          'descriptionSummary',
+          'keyRequirements',
+          'matchScore',
+          'matchRationale',
+          'matchedSkills',
+          'missingSkills',
+          'tailoringTips',
+          'groundedSources',
+          'status',
+          'isFavorite',
+          'submissionPreference',
+          'tailoredResume',
+          'coverLetter',
+          'interviewPrep',
+          'discoveredAt',
+          'notes',
+          'applicationTracker',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.id == jobId &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.company is string && data.company.size() >= 1 && data.company.size() <= 200 &&
+        isOptionalString(data, 'location', 200) &&
+        isOptionalString(data, 'workMode', 64) &&
+        isOptionalString(data, 'salaryRange', 140) &&
+        isOptionalString(data, 'sourcePlatform', 100) &&
+        isOptionalString(data, 'listingUrl', 2048) &&
+        isOptionalString(data, 'postedDate', 80) &&
+        isOptionalString(data, 'descriptionSummary', 4000) &&
+        isOptionalStringList(data, 'keyRequirements', 30) &&
+        data.matchScore is number && data.matchScore >= 0 && data.matchScore <= 100 &&
+        isOptionalString(data, 'matchRationale', 2000) &&
+        isOptionalStringList(data, 'matchedSkills', 40) &&
+        isOptionalStringList(data, 'missingSkills', 40) &&
+        isOptionalStringList(data, 'tailoringTips', 20) &&
+        isOptionalMapList(data, 'groundedSources', 20) &&
+        data.status in ['new', 'saved', 'applied', 'dismissed'] &&
+        isOptionalBool(data, 'isFavorite') &&
+        data.submissionPreference in ['original', 'tailored'] &&
+        isOptionalMap(data, 'tailoredResume') &&
+        isOptionalMap(data, 'coverLetter') &&
+        isOptionalMap(data, 'interviewPrep') &&
+        data.discoveredAt is string && data.discoveredAt.size() <= 64 &&
+        isOptionalString(data, 'notes', 3000) &&
+        data.applicationTracker is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIgnoredJob(data, userId, ignoredId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'id',
+          'key',
+          'title',
+          'company',
+          'matchScore',
+          'ignoredAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'key',
+          'listingUrl',
+          'title',
+          'company',
+          'location',
+          'workMode',
+          'sourcePlatform',
+          'matchScore',
+          'ignoredAt',
+          'originalJob',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.id == ignoredId &&
+        isValidId(data.id) &&
+        data.key is string && data.key.size() >= 1 && data.key.size() <= 320 &&
+        isOptionalString(data, 'listingUrl', 2048) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.company is string && data.company.size() >= 1 && data.company.size() <= 200 &&
+        isOptionalString(data, 'location', 200) &&
+        isOptionalString(data, 'workMode', 64) &&
+        isOptionalString(data, 'sourcePlatform', 100) &&
+        data.matchScore is number && data.matchScore >= 0 && data.matchScore <= 100 &&
+        data.ignoredAt is string && data.ignoredAt.size() <= 64 &&
+        isOptionalMap(data, 'originalJob') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDigestReport(data, userId, digestId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'id',
+          'generatedAt',
+          'scheduledForDate',
+          'trigger',
+          'subject',
+          'matchCount',
+          'averageMatchScore',
+          'deliveryStatus',
+          'items',
+          'htmlBody',
+          'textBody',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'generatedAt',
+          'scheduledForDate',
+          'trigger',
+          'recipientEmail',
+          'subject',
+          'matchCount',
+          'averageMatchScore',
+          'deliveryStatus',
+          'deliveryNote',
+          'items',
+          'htmlBody',
+          'textBody',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.id == digestId &&
+        isValidId(data.id) &&
+        data.generatedAt is string && data.generatedAt.size() <= 64 &&
+        data.scheduledForDate is string && data.scheduledForDate.size() <= 32 &&
+        data.trigger in ['scheduled', 'manual'] &&
+        isOptionalString(data, 'recipientEmail', 200) &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 300 &&
+        data.matchCount is number && data.matchCount >= 0 && data.matchCount <= 100 &&
+        data.averageMatchScore is number && data.averageMatchScore >= 0 && data.averageMatchScore <= 100 &&
+        data.deliveryStatus in ['sent_gmail', 'sent_smtp', 'ready_manual', 'failed'] &&
+        isOptionalString(data, 'deliveryNote', 500) &&
+        data.items is list && data.items.size() <= 30 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.htmlBody is string && data.htmlBody.size() <= 150000 &&
+        data.textBody is string && data.textBody.size() <= 80000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidWorkspace(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'activeResumeProfileId',
+          'criteria',
+          'digestSettings',
+          'lastSearchAt',
+          'syncedGmailMessageIds',
+          'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- Subcollection: /users/{userId}/resumes/{resumeId} ---
+      match /resumes/{resumeId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(resumeId) && parentWorkspaceOwned(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid && parentWorkspaceOwned(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(resumeId) &&
+          isValidResumeProfile(incoming(), userId, resumeId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceOwned(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(resumeId) &&
+          isValidResumeProfile(incoming(), userId, resumeId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'fullName',
+            'headline',
+            'email',
+            'location',
+            'yearsExperience',
+            'summary',
+            'skills',
+            'targetRoles',
+            'highlights',
+            'rawText',
+            'fileName',
+            'hasOriginalPdf',
+            'updatedAtIso',
+            'updatedAt'
+          ]) &&
+          parentWorkspaceOwned(userId);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(resumeId) && parentWorkspaceOwned(userId);
+      }
+
+      // --- Subcollection: /users/{userId}/jobs/{jobId} ---
+      match /jobs/{jobId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(jobId) && parentWorkspaceOwned(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid && parentWorkspaceOwned(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          isValidJobMatch(incoming(), userId, jobId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceOwned(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(jobId) &&
+          isValidJobMatch(incoming(), userId, jobId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Update status / favorite / notes / tracker
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'isFavorite',
+              'submissionPreference',
+              'notes',
+              'applicationTracker',
+              'updatedAt'
+            ]) ||
+            // Action: Update AI tailoring, cover letter, or interview prep materials
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'tailoredResume',
+              'coverLetter',
+              'interviewPrep',
+              'submissionPreference',
+              'updatedAt'
+            ])
+          ) &&
+          parentWorkspaceOwned(userId);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(jobId) && parentWorkspaceOwned(userId);
+      }
+
+      // --- Subcollection: /users/{userId}/ignoredJobs/{ignoredId} ---
+      match /ignoredJobs/{ignoredId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(ignoredId) && parentWorkspaceOwned(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid && parentWorkspaceOwned(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(ignoredId) &&
+          isValidIgnoredJob(incoming(), userId, ignoredId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceOwned(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(ignoredId) &&
+          isValidIgnoredJob(incoming(), userId, ignoredId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'originalJob',
+            'ignoredAt',
+            'updatedAt'
+          ]) &&
+          parentWorkspaceOwned(userId);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(ignoredId) && parentWorkspaceOwned(userId);
+      }
+
+      // --- Subcollection: /users/{userId}/digests/{digestId} ---
+      match /digests/{digestId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(digestId) && parentWorkspaceOwned(userId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid && parentWorkspaceOwned(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(digestId) &&
+          isValidDigestReport(incoming(), userId, digestId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentWorkspaceOwned(userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(digestId) &&
+          isValidDigestReport(incoming(), userId, digestId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'deliveryStatus',
+            'deliveryNote',
+            'recipientEmail',
+            'updatedAt'
+          ]) &&
+          parentWorkspaceOwned(userId);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(digestId) && parentWorkspaceOwned(userId);
+      }
+    }
+  }
+}

@@ -7,6 +7,8 @@ import {
   ExternalLink,
   FileDiff,
   Loader2,
+  Mail,
+  MessageSquare,
   Printer,
   RefreshCw,
   RotateCcw,
@@ -15,19 +17,38 @@ import {
 import { exportResumeDocument } from '../lib/api.ts';
 import { computeLineDiff } from '../lib/diff.ts';
 import { applyBulkChangeState, applyChangeStateToText } from '../lib/tailor.ts';
-import type { JobMatch, ResumeChangeItem, ResumeProfile, TailoredResume } from '../types.ts';
+import { CoverLetterPanel } from './CoverLetterPanel.tsx';
+import { InterviewPrepPanel } from './InterviewPrepPanel.tsx';
+import type { StudioSection } from './TodayView.tsx';
+import type {
+  CoverLetterDraft,
+  CoverLetterTone,
+  InterviewPrepKit,
+  JobMatch,
+  ResumeChangeItem,
+  ResumeProfile,
+  TailoredResume,
+} from '../types.ts';
 
 interface TailorStudioViewProps {
   resume: ResumeProfile;
   jobs: JobMatch[];
   selectedJobId: string | null;
+  initialSection?: StudioSection;
   tailoringJobId: string | null;
+  coverLetterJobId: string | null;
+  interviewPrepJobId: string | null;
   onSelectJob: (jobId: string) => void;
+  onChangeSection?: (section: StudioSection) => void;
   onGenerateTailored: (jobId: string) => Promise<void>;
   onUpdateTailored: (
     jobId: string,
     payload: Partial<TailoredResume> & { selectForSubmission?: boolean }
   ) => Promise<void>;
+  onGenerateCoverLetter: (jobId: string, tone: CoverLetterTone) => Promise<void>;
+  onSaveCoverLetter: (jobId: string, draft: CoverLetterDraft) => Promise<void>;
+  onGenerateInterviewPrep: (jobId: string) => Promise<void>;
+  onSaveInterviewPrep: (jobId: string, kit: InterviewPrepKit) => Promise<void>;
   onMarkApplied: (jobId: string) => Promise<void>;
 }
 
@@ -44,10 +65,18 @@ export function TailorStudioView({
   resume,
   jobs,
   selectedJobId,
+  initialSection = 'resume',
   tailoringJobId,
+  coverLetterJobId,
+  interviewPrepJobId,
   onSelectJob,
+  onChangeSection,
   onGenerateTailored,
   onUpdateTailored,
+  onGenerateCoverLetter,
+  onSaveCoverLetter,
+  onGenerateInterviewPrep,
+  onSaveInterviewPrep,
   onMarkApplied,
 }: TailorStudioViewProps) {
   const activeJobs = jobs.filter((j) => j.status !== 'dismissed');
@@ -56,6 +85,18 @@ export function TailorStudioView({
     activeJobs.find((j) => j.tailoredResume !== null) ??
     activeJobs[0] ??
     null;
+
+  const [section, setSection] = useState<StudioSection>(initialSection);
+  const [trackedInitialSection, setTrackedInitialSection] = useState<StudioSection>(initialSection);
+  if (initialSection !== trackedInitialSection) {
+    setTrackedInitialSection(initialSection);
+    setSection(initialSection);
+  }
+
+  const handleSetSection = (next: StudioSection) => {
+    setSection(next);
+    onChangeSection?.(next);
+  };
 
   const [tab, setTab] = useState<StudioTab>('changes');
   const [editedText, setEditedText] = useState(selectedJob?.tailoredResume?.tailoredText ?? '');
@@ -306,10 +347,10 @@ export function TailorStudioView({
       <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between border-b border-slate-200 dark:border-slate-800 pb-6 no-print">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-            Resume Tailoring &amp; Review Studio
+            Application &amp; Interview Studio
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Inspect every change made from your original resume before deciding whether to submit the revised version.
+            Tailor your resume with full line-by-line review, draft a role-specific cover letter, and practice interview questions in one place.
           </p>
         </div>
 
@@ -327,7 +368,7 @@ export function TailorStudioView({
             ))}
           </select>
 
-          {selectedJob && (
+          {selectedJob && section === 'resume' && (
             <button
               type="button"
               disabled={tailoringJobId === selectedJob.id}
@@ -351,6 +392,77 @@ export function TailorStudioView({
         </div>
       </div>
 
+      {/* Studio 3-Mode Top Switcher */}
+      {selectedJob && (
+        <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 no-print overflow-x-auto max-w-full">
+          <button
+            type="button"
+            onClick={() => handleSetSection('resume')}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              section === 'resume'
+                ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <FileDiff className="h-3.5 w-3.5" />
+            Tailored Resume
+            {selectedJob.tailoredResume && (
+              <span className="font-mono text-[10px] opacity-80">Ready</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSetSection('cover_letter')}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              section === 'cover_letter'
+                ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <Mail className="h-3.5 w-3.5" />
+            Cover Letter
+            {selectedJob.coverLetter && (
+              <span className="font-mono text-[10px] opacity-80">Drafted</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSetSection('interview_prep')}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+              section === 'interview_prep'
+                ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            Interview Prep
+            {selectedJob.interviewPrep && (
+              <span className="font-mono text-[10px] opacity-80">
+                {selectedJob.interviewPrep.questions.filter((q) => q.practiced).length}/
+                {selectedJob.interviewPrep.questions.length}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {selectedJob && section === 'cover_letter' ? (
+        <CoverLetterPanel
+          resume={resume}
+          job={selectedJob}
+          isGenerating={coverLetterJobId === selectedJob.id}
+          onGenerate={onGenerateCoverLetter}
+          onSave={onSaveCoverLetter}
+        />
+      ) : selectedJob && section === 'interview_prep' ? (
+        <InterviewPrepPanel
+          job={selectedJob}
+          isGenerating={interviewPrepJobId === selectedJob.id}
+          onGenerate={onGenerateInterviewPrep}
+          onSave={onSaveInterviewPrep}
+        />
+      ) : (
+      <>
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300 no-print">
           {error}
@@ -820,6 +932,8 @@ export function TailorStudioView({
                 </button>
               </div>
               <textarea
+                spellCheck={true}
+                autoCorrect="on"
                 value={editedText}
                 onChange={(e) => setEditedText(e.target.value)}
                 rows={26}
@@ -836,6 +950,8 @@ export function TailorStudioView({
           </div>
         </>
       ) : null}
+      </>
+      )}
     </div>
   );
 }

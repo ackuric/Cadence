@@ -1,17 +1,21 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   ExternalLink,
+  FileText,
   Globe,
   Loader2,
+  Mail,
+  Send,
   Square,
   X,
 } from 'lucide-react';
-import type { BoardProgress, SearchMatchPreview, SearchProgressState } from '../types.ts';
+import type { BoardProgress, DigestReport, SearchMatchPreview, SearchProgressState } from '../types.ts';
 
 interface SearchProgressPanelProps {
   progress: SearchProgressState;
@@ -20,6 +24,10 @@ interface SearchProgressPanelProps {
   onRetry?: () => void;
   canSelectPreview?: (preview: SearchMatchPreview) => boolean;
   onSelectPreview?: (preview: SearchMatchPreview) => boolean;
+  defaultRecipientEmail?: string;
+  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestReport | null>;
+  onGenerateReportOnly?: () => Promise<DigestReport | null>;
+  onOpenDigest?: () => void;
 }
 
 function getSafeExternalUrl(raw?: string): string | null {
@@ -62,8 +70,85 @@ export function SearchProgressPanel({
   onRetry,
   canSelectPreview,
   onSelectPreview,
+  defaultRecipientEmail = '',
+  onSendReportViaGmail,
+  onGenerateReportOnly,
+  onOpenDigest,
 }: SearchProgressPanelProps) {
   const [showLog, setShowLog] = useState(true);
+  const [recipientEmail, setRecipientEmail] = useState(defaultRecipientEmail);
+  const [promptDismissed, setPromptDismissed] = useState(false);
+  const [sendingMode, setSendingMode] = useState<'gmail' | 'compile' | null>(null);
+  const [reportResult, setReportResult] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const [trackedPhase, setTrackedPhase] = useState(progress.phase);
+  if (progress.phase !== trackedPhase) {
+    setTrackedPhase(progress.phase);
+    if (progress.phase === 'preparing' || progress.phase === 'searching') {
+      setPromptDismissed(false);
+      setReportResult(null);
+      setSendingMode(null);
+      if (defaultRecipientEmail && !recipientEmail) {
+        setRecipientEmail(defaultRecipientEmail);
+      }
+    }
+  }
+
+  const handleSendViaGmail = async () => {
+    if (!onSendReportViaGmail) return;
+    const clean = recipientEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      setReportResult({
+        type: 'error',
+        message: 'Enter a valid recipient email address before sending the report.',
+      });
+      return;
+    }
+    setSendingMode('gmail');
+    setReportResult(null);
+    try {
+      const report = await onSendReportViaGmail(clean);
+      setReportResult({
+        type: 'success',
+        message:
+          report?.deliveryNote ||
+          `Job Scout report sent to ${clean}.`,
+      });
+    } catch (err) {
+      setReportResult({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to send report via Gmail.',
+      });
+    } finally {
+      setSendingMode(null);
+    }
+  };
+
+  const handleCompileOnly = async () => {
+    if (!onGenerateReportOnly) return;
+    setSendingMode('compile');
+    setReportResult(null);
+    try {
+      const report = await onGenerateReportOnly();
+      setReportResult({
+        type: 'success',
+        message:
+          report?.deliveryNote ||
+          'Report compiled and saved to Daily Digest.',
+      });
+    } catch (err) {
+      setReportResult({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to generate report.',
+      });
+    } finally {
+      setSendingMode(null);
+    }
+  };
+
   const isRunning =
     progress.phase === 'preparing' ||
     progress.phase === 'searching' ||
@@ -226,6 +311,111 @@ export function SearchProgressPanel({
           </div>
         </div>
       </div>
+
+      {/* Post-Scout Prompt: Submit Match Report Now */}
+      {progress.phase === 'completed' &&
+        !promptDismissed &&
+        (onSendReportViaGmail || onGenerateReportOnly) && (
+          <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-blue-50/70 dark:bg-blue-950/35 p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Mail className="h-4 w-4 text-blue-700 dark:text-blue-400 mt-0.5 shrink-0" />
+                <div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Submit your Job Scout report now?
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                    Email a clean summary of your top matches right away, or compile a report preview in Daily Digest.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPromptDismissed(true)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer shrink-0"
+              >
+                Not now
+              </button>
+            </div>
+
+            {reportResult ? (
+              <div
+                className={`flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg border px-3.5 py-2.5 text-xs ${
+                  reportResult.type === 'success'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200'
+                    : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300'
+                }`}
+              >
+                <span>{reportResult.message}</span>
+                <div className="flex items-center gap-3 shrink-0">
+                  {reportResult.type === 'error' && (
+                    <button
+                      type="button"
+                      onClick={() => setReportResult(null)}
+                      className="font-semibold underline cursor-pointer"
+                    >
+                      Try again
+                    </button>
+                  )}
+                  {reportResult.type === 'success' && onOpenDigest && (
+                    <button
+                      type="button"
+                      onClick={onOpenDigest}
+                      className="inline-flex items-center gap-1 font-semibold underline cursor-pointer whitespace-nowrap"
+                    >
+                      Open Daily Digest
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                {onSendReportViaGmail && (
+                  <input
+                    type="email"
+                    value={recipientEmail}
+                    onChange={(e) => setRecipientEmail(e.target.value)}
+                    placeholder="Recipient email address"
+                    className="flex-1 min-w-[200px] rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                  />
+                )}
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onSendReportViaGmail && (
+                    <button
+                      type="button"
+                      disabled={sendingMode !== null}
+                      onClick={() => void handleSendViaGmail()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 dark:bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:hover:bg-blue-500 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {sendingMode === 'gmail' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      {sendingMode === 'gmail' ? 'Sending...' : 'Send Report Now'}
+                    </button>
+                  )}
+                  {onGenerateReportOnly && (
+                    <button
+                      type="button"
+                      disabled={sendingMode !== null}
+                      onClick={() => void handleCompileOnly()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {sendingMode === 'compile' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5" />
+                      )}
+                      {sendingMode === 'compile' ? 'Compiling...' : 'Save Preview Only'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
       {/* Job Board Status Grid */}
       {progress.boards.length > 0 && (

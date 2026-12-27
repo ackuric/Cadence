@@ -1,16 +1,18 @@
 import type {
-  ApplicationTracker,
+  CoverLetterDraft,
+  CoverLetterTone,
   DigestReport,
   DigestSettings,
-  GmailJobUpdate,
   GmailScanResponse,
   IgnoredJob,
+  InterviewPrepKit,
   JobMatch,
+  PreferenceSignals,
   ResumeProfile,
   SearchCriteria,
   SearchProgressState,
+  SmtpStatus,
   TailoredResume,
-  WorkspaceApiResponse,
 } from '../types.ts';
 
 export class ApiError extends Error {
@@ -37,19 +39,19 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function fetchWorkspace(): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/workspace');
+export function fetchSmtpStatus(): Promise<{ smtp: SmtpStatus }> {
+  return request<{ smtp: SmtpStatus }>('/api/smtp-status');
 }
 
-export function parseResume(payload: {
+export function parseResumeStateless(payload: {
   text?: string;
   pdfBase64?: string;
   docxBase64?: string;
   fileName?: string | null;
-}): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/resume/parse', {
+}): Promise<{ profile: ResumeProfile; smtp: SmtpStatus }> {
+  return request<{ profile: ResumeProfile; smtp: SmtpStatus }>('/api/resume/parse', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, stateless: true }),
   });
 }
 
@@ -82,6 +84,55 @@ export async function exportResumeDocument(payload: {
   URL.revokeObjectURL(url);
 }
 
+export async function exportCoverLetterDocument(payload: {
+  body: string;
+  format: 'docx' | 'pdf';
+  fileName?: string;
+  candidateName?: string;
+  candidateContact?: string;
+  subjectLine?: string;
+}): Promise<void> {
+  const res = await fetch('/api/jobs/cover-letter/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof errData?.error === 'string' ? errData.error : `Export failed (${res.status})`
+    );
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="([^"]+)"/i);
+  const downloadName = match?.[1] || `cover-letter.${payload.format}`;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = downloadName;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+export async function downloadDigestEml(report: DigestReport, senderDisplayName: string): Promise<void> {
+  const res = await fetch('/api/digest/eml', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ report, senderDisplayName }),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to download .eml (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `cadence-digest-${(report.scheduledForDate || 'report').replace(/[^0-9-]/g, '')}.eml`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 export async function fetchPreviewPdfBlob(payload: {
   text: string;
   candidateName?: string;
@@ -100,31 +151,6 @@ export async function fetchPreviewPdfBlob(payload: {
   return res.blob();
 }
 
-export function saveResume(resume: Partial<ResumeProfile>): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/workspace/resume', {
-    method: 'PUT',
-    body: JSON.stringify(resume),
-  });
-}
-
-export function saveCriteria(criteria: Partial<SearchCriteria>): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/workspace/criteria', {
-    method: 'PUT',
-    body: JSON.stringify(criteria),
-  });
-}
-
-export function runJobSearch(): Promise<
-  WorkspaceApiResponse & { addedCount: number; sourcesCount?: number }
-> {
-  return request<WorkspaceApiResponse & { addedCount: number; sourcesCount?: number }>(
-    '/api/jobs/search',
-    {
-      method: 'POST',
-    }
-  );
-}
-
 export async function stopActiveJobSearch(): Promise<void> {
   await fetch('/api/jobs/search-stop', { method: 'POST' }).catch(() => {});
 }
@@ -132,7 +158,9 @@ export async function stopActiveJobSearch(): Promise<void> {
 export type JobSearchStreamOutcome =
   | {
       type: 'done';
-      data: WorkspaceApiResponse & {
+      data: {
+        jobs: JobMatch[];
+        smtp: SmtpStatus;
         addedCount: number;
         sourcesCount: number;
         progress: SearchProgressState;
@@ -142,12 +170,23 @@ export type JobSearchStreamOutcome =
   | { type: 'error'; error: string; retryHint?: string | null; status?: number; progress?: SearchProgressState };
 
 export async function runJobSearchStream(options: {
+  resume: ResumeProfile;
+  criteria: SearchCriteria;
+  ignoredJobs: IgnoredJob[];
+  preferenceSignals: PreferenceSignals;
   signal: AbortSignal;
   onProgress: (state: SearchProgressState) => void;
 }): Promise<JobSearchStreamOutcome> {
   const res = await fetch('/api/jobs/search-stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      stateless: true,
+      resume: options.resume,
+      criteria: options.criteria,
+      ignoredJobs: options.ignoredJobs,
+      preferenceSignals: options.preferenceSignals,
+    }),
     signal: options.signal,
   });
 
@@ -196,7 +235,9 @@ export async function runJobSearchStream(options: {
       lastProgress = state;
       options.onProgress(state);
     } else if (eventName === 'done') {
-      const doneData = payload as unknown as WorkspaceApiResponse & {
+      const doneData = payload as unknown as {
+        jobs: JobMatch[];
+        smtp: SmtpStatus;
         addedCount: number;
         sourcesCount: number;
         progress: SearchProgressState;
@@ -271,159 +312,113 @@ export async function runJobSearchStream(options: {
   };
 }
 
-export function analyzeJobUrl(url: string): Promise<WorkspaceApiResponse & { job: JobMatch }> {
-  return request<WorkspaceApiResponse & { job: JobMatch }>('/api/jobs/analyze-url', {
+export function analyzeJobUrlStateless(
+  url: string,
+  resume: ResumeProfile
+): Promise<{ job: JobMatch; smtp: SmtpStatus }> {
+  return request<{ job: JobMatch; smtp: SmtpStatus }>('/api/jobs/analyze-url', {
     method: 'POST',
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, resume, stateless: true }),
   });
 }
 
-export function analyzeJobText(payload: {
+export function analyzeJobTextStateless(payload: {
   rawDescription: string;
   listingUrl?: string;
   titleHint?: string;
   companyHint?: string;
-}): Promise<WorkspaceApiResponse & { job: JobMatch }> {
-  return request<WorkspaceApiResponse & { job: JobMatch }>('/api/jobs/analyze-text', {
+  resume: ResumeProfile;
+}): Promise<{ job: JobMatch; smtp: SmtpStatus }> {
+  return request<{ job: JobMatch; smtp: SmtpStatus }>('/api/jobs/analyze-text', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, stateless: true }),
   });
 }
 
-export function updateJob(
-  id: string,
-  payload: Partial<Pick<JobMatch, 'status' | 'isFavorite' | 'submissionPreference' | 'notes'>> & {
-    applicationTracker?: Partial<ApplicationTracker>;
-  }
-): Promise<WorkspaceApiResponse & { job: JobMatch }> {
-  return request<WorkspaceApiResponse & { job: JobMatch }>(`/api/jobs/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
-}
-
-export function deleteJob(id: string): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>(`/api/jobs/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
-}
-
-export function clearAllJobs(): Promise<
-  WorkspaceApiResponse & { clearedCount?: number; keptCount?: number }
-> {
-  return request<WorkspaceApiResponse & { clearedCount?: number; keptCount?: number }>('/api/jobs', {
-    method: 'DELETE',
-  });
-}
-
-export function restoreJob(job: JobMatch): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/jobs/restore', {
+export function generateTailoredResumeStateless(
+  resume: ResumeProfile,
+  job: JobMatch
+): Promise<{ tailoredResume: TailoredResume; smtp: SmtpStatus }> {
+  return request<{ tailoredResume: TailoredResume; smtp: SmtpStatus }>('/api/jobs/tailor', {
     method: 'POST',
-    body: JSON.stringify({ job }),
+    body: JSON.stringify({ resume, job }),
   });
 }
 
-export function ignoreJob(id: string): Promise<WorkspaceApiResponse & { ignored: IgnoredJob }> {
-  return request<WorkspaceApiResponse & { ignored: IgnoredJob }>(
-    `/api/jobs/${encodeURIComponent(id)}/ignore`,
-    {
-      method: 'POST',
-    }
-  );
-}
-
-export function restoreIgnoredJob(
-  key: string
-): Promise<WorkspaceApiResponse & { restoredJob: JobMatch | null }> {
-  return request<WorkspaceApiResponse & { restoredJob: JobMatch | null }>(
-    '/api/jobs/ignored/restore',
-    {
-      method: 'POST',
-      body: JSON.stringify({ key }),
-    }
-  );
-}
-
-export function clearIgnoredJobs(key?: string): Promise<WorkspaceApiResponse> {
-  const qs = key ? `?key=${encodeURIComponent(key)}` : '';
-  return request<WorkspaceApiResponse>(`/api/jobs/ignored${qs}`, {
-    method: 'DELETE',
+export function generateCoverLetterStateless(
+  resume: ResumeProfile,
+  job: JobMatch,
+  tone: CoverLetterTone
+): Promise<{ coverLetter: CoverLetterDraft; smtp: SmtpStatus }> {
+  return request<{ coverLetter: CoverLetterDraft; smtp: SmtpStatus }>('/api/jobs/cover-letter', {
+    method: 'POST',
+    body: JSON.stringify({ resume, job, tone }),
   });
 }
 
-export function generateTailoredResume(
-  jobId: string
-): Promise<WorkspaceApiResponse & { job: JobMatch }> {
-  return request<WorkspaceApiResponse & { job: JobMatch }>(
-    `/api/jobs/${encodeURIComponent(jobId)}/tailor`,
-    {
-      method: 'POST',
-    }
-  );
+export function generateInterviewPrepStateless(
+  resume: ResumeProfile,
+  job: JobMatch
+): Promise<{ interviewPrep: InterviewPrepKit; smtp: SmtpStatus }> {
+  return request<{ interviewPrep: InterviewPrepKit; smtp: SmtpStatus }>('/api/jobs/interview-prep', {
+    method: 'POST',
+    body: JSON.stringify({ resume, job }),
+  });
 }
 
-export function updateTailoredResume(
-  jobId: string,
-  payload: Partial<TailoredResume> & { selectForSubmission?: boolean }
-): Promise<WorkspaceApiResponse & { job: JobMatch }> {
-  return request<WorkspaceApiResponse & { job: JobMatch }>(
-    `/api/jobs/${encodeURIComponent(jobId)}/tailor`,
+export function generateDigestStateless(payload: {
+  resume: ResumeProfile;
+  criteria: SearchCriteria;
+  jobs: JobMatch[];
+  ignoredJobs: IgnoredJob[];
+  preferenceSignals: PreferenceSignals;
+  digestSettings: DigestSettings;
+  refreshJobs: boolean;
+}): Promise<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }> {
+  return request<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }>(
+    '/api/digest/generate',
     {
-      method: 'PATCH',
+      method: 'POST',
       body: JSON.stringify(payload),
     }
   );
-}
-
-export function saveDigestSettings(
-  settings: Partial<DigestSettings>
-): Promise<WorkspaceApiResponse> {
-  return request<WorkspaceApiResponse>('/api/digest/settings', {
-    method: 'PUT',
-    body: JSON.stringify(settings),
-  });
-}
-
-export function sendDigestNow(
-  refreshJobs: boolean
-): Promise<WorkspaceApiResponse & { report: DigestReport }> {
-  return request<WorkspaceApiResponse & { report: DigestReport }>('/api/digest/send', {
-    method: 'POST',
-    body: JSON.stringify({ refreshJobs }),
-  });
 }
 
 export function sendDigestViaGmailApi(
   accessToken: string,
-  payload: { digestId?: string; refreshJobs?: boolean; recipientEmail?: string }
-): Promise<WorkspaceApiResponse & { report: DigestReport }> {
-  return request<WorkspaceApiResponse & { report: DigestReport }>('/api/gmail/send-digest', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}` },
-    body: JSON.stringify(payload),
-  });
+  payload: {
+    report?: DigestReport;
+    resume?: ResumeProfile;
+    criteria?: SearchCriteria;
+    jobs?: JobMatch[];
+    ignoredJobs?: IgnoredJob[];
+    preferenceSignals?: PreferenceSignals;
+    digestSettings?: DigestSettings;
+    refreshJobs?: boolean;
+    recipientEmail?: string;
+  }
+): Promise<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }> {
+  return request<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }>(
+    '/api/gmail/send-digest',
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ ...payload, stateless: true }),
+    }
+  );
 }
 
 export function scanGmailReplies(
   accessToken: string,
-  daysBack: number
+  payload: {
+    daysBack: number;
+    jobs: JobMatch[];
+    syncedGmailMessageIds: string[];
+  }
 ): Promise<GmailScanResponse> {
   return request<GmailScanResponse>('/api/gmail/scan-replies', {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}` },
-    body: JSON.stringify({ daysBack }),
+    body: JSON.stringify(payload),
   });
-}
-
-export function applyGmailUpdates(payload: {
-  updates: GmailJobUpdate[];
-  createUnmatched: boolean;
-}): Promise<WorkspaceApiResponse & { appliedCount: number; createdCount: number }> {
-  return request<WorkspaceApiResponse & { appliedCount: number; createdCount: number }>(
-    '/api/gmail/apply-updates',
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }
-  );
 }
