@@ -34,10 +34,13 @@ import {
   stopActiveJobSearch,
 } from './lib/api.ts';
 import {
+  bulkIgnoreJobsInFirestore,
+  bulkUpdateJobsInFirestore,
   createDefaultResumeProfile,
   createDigestReportInFirestore,
   createIgnoredJobInFirestore,
   createJobsInFirestore,
+  deleteDigestReportFromFirestore,
   deleteIgnoredBatchFromFirestore,
   deleteIgnoredJobFromFirestore,
   deleteJobFromFirestore,
@@ -54,9 +57,11 @@ import {
   updateWorkspaceRootFields,
 } from './lib/firestoreStore.ts';
 import { clearAccessToken, googleSignIn, initAuth, logout } from './lib/gmailAuth.ts';
+import { compactDigestsForRequest } from './lib/digest.ts';
 import { normalizeEnabledFeeds } from './lib/jobSources.ts';
 import { createDefaultTracker, normalizeTracker, todayIsoDate } from './lib/tracker.ts';
 import { SignedOutLanding } from './components/SignedOutLanding.tsx';
+import { ThemePaletteDots, type ThemePalette } from './components/ThemePaletteDots.tsx';
 import { TodayView, type StudioSection } from './components/TodayView.tsx';
 import { ResumeView } from './components/ResumeView.tsx';
 import { CriteriaView } from './components/CriteriaView.tsx';
@@ -68,6 +73,7 @@ import type {
   ApplicationTracker,
   CoverLetterDraft,
   CoverLetterTone,
+  DigestActionResult,
   DigestReport,
   DigestSettings,
   GmailJobUpdate,
@@ -153,6 +159,12 @@ export default function App() {
     return document.documentElement.classList.contains('dark') ? 'dark' : 'light';
   });
 
+  const [palette, setPalette] = useState<ThemePalette>(() => {
+    if (typeof window === 'undefined') return 'blue';
+    const current = document.documentElement.dataset.palette;
+    return current === 'purple' || current === 'grayscale' || current === 'blue' ? current : 'blue';
+  });
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -166,6 +178,15 @@ export default function App() {
       // ignore storage errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.palette = palette;
+    try {
+      localStorage.setItem('cadence-palette', palette);
+    } catch {
+      // ignore storage errors
+    }
+  }, [palette]);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -943,6 +964,107 @@ export default function App() {
     }
   };
 
+  const handleBulkUpdateJobs = async (jobIds: string[], status: 'saved' | 'applied') => {
+    const uid = requireAuthUid();
+    if (!workspace || jobIds.length === 0) return;
+    const idSet = new Set(jobIds);
+    const targets = workspace.jobs.filter((j) => idSet.has(j.id));
+    if (targets.length === 0) return;
+
+    const today = todayIsoDate();
+    const updates = targets.map((job) => {
+      if (status !== 'applied' || job.status === 'applied') {
+        return { id: job.id, status };
+      }
+      const currentTracker = normalizeTracker(job.applicationTracker);
+      const nextTracker: ApplicationTracker = {
+        ...currentTracker,
+        appliedAt: currentTracker.appliedAt || today,
+        responseStatus:
+          currentTracker.responseStatus === 'not_applied'
+            ? 'awaiting_reply'
+            : currentTracker.responseStatus,
+        resumeVersionSubmitted:
+          currentTracker.resumeVersionSubmitted === 'none'
+            ? job.submissionPreference
+            : currentTracker.resumeVersionSubmitted,
+        timeline: currentTracker.timeline.some((e) => e.type === 'applied')
+          ? currentTracker.timeline
+          : [
+              {
+                id: makeClientId(),
+                date: today,
+                type: 'applied',
+                summary: `Marked as Applied (${
+                  job.submissionPreference === 'tailored'
+                    ? 'Tailored Resume'
+                    : 'Original Master Resume'
+                }).`,
+              },
+              ...currentTracker.timeline,
+            ],
+      };
+      return { id: job.id, status, applicationTracker: nextTracker };
+    });
+
+    await bulkUpdateJobsInFirestore(uid, updates);
+    const updateMap = new Map(updates.map((u) => [u.id, u]));
+    setWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            jobs: prev.jobs.map((j) => {
+              const u = updateMap.get(j.id);
+              if (!u) return j;
+              return {
+                ...j,
+                status: u.status,
+                applicationTracker: u.applicationTracker ?? j.applicationTracker,
+              };
+            }),
+          }
+        : prev
+    );
+  };
+
+  const handleBulkIgnoreJobs = async (jobIds: string[]) => {
+    const uid = requireAuthUid();
+    if (!workspace || jobIds.length === 0) return;
+    const idSet = new Set(jobIds);
+    const targets = workspace.jobs.filter((j) => idSet.has(j.id));
+    if (targets.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const ignoredEntries: IgnoredJob[] = targets.map((job) => ({
+      id: makeClientId(),
+      key: jobIdentityKey(job.company, job.title),
+      listingUrl: job.listingUrl,
+      title: job.title,
+      company: job.company,
+      location: job.location,
+      workMode: job.workMode,
+      sourcePlatform: job.sourcePlatform,
+      matchScore: job.matchScore,
+      ignoredAt: nowIso,
+      originalJob: job,
+    }));
+
+    const deleteIds = targets.map((j) => j.id);
+    const savedIgnored = await bulkIgnoreJobsInFirestore(uid, ignoredEntries, deleteIds);
+    const deleteSet = new Set(deleteIds);
+
+    setWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            jobs: prev.jobs.filter((j) => !deleteSet.has(j.id)),
+            ignoredJobs: [...savedIgnored, ...(prev.ignoredJobs ?? [])],
+          }
+        : prev
+    );
+    setStudioJobId((prev) => (prev && deleteSet.has(prev) ? null : prev));
+  };
+
   const handleClearJobs = async () => {
     const uid = requireAuthUid();
     if (!workspace) return;
@@ -1156,9 +1278,9 @@ export default function App() {
     setWorkspace((prev) => (prev ? { ...prev, digestSettings: merged } : prev));
   };
 
-  const handleSendDigestNow = async (refreshJobs: boolean): Promise<DigestReport | null> => {
+  const handleSendDigestNow = async (refreshJobs: boolean): Promise<DigestActionResult> => {
     const uid = requireAuthUid();
-    if (!workspace) return null;
+    if (!workspace) return { report: null };
     const data = await generateDigestStateless({
       resume: workspace.resume,
       criteria: workspace.criteria,
@@ -1166,6 +1288,7 @@ export default function App() {
       ignoredJobs: workspace.ignoredJobs ?? [],
       preferenceSignals: extractPreferenceSignals(workspace),
       digestSettings: workspace.digestSettings,
+      previousDigests: compactDigestsForRequest(workspace.digests),
       refreshJobs,
     });
     setSmtp(data.smtp);
@@ -1177,6 +1300,23 @@ export default function App() {
     );
     const savedNewJobs =
       uniqueNew.length > 0 ? await createJobsInFirestore(uid, uniqueNew) : [];
+
+    if (data.skipped || !data.report) {
+      if (savedNewJobs.length > 0) {
+        setWorkspace((prev) =>
+          prev ? { ...prev, jobs: [...savedNewJobs, ...prev.jobs] } : prev
+        );
+      }
+      return {
+        report: null,
+        skipped: true,
+        skippedDuplicatesCount: data.skippedDuplicatesCount ?? 0,
+        message:
+          data.message ||
+          'No new unreported matches found — previously reported matches were skipped to avoid duplicates.',
+      };
+    }
+
     const savedReport = await createDigestReportInFirestore(uid, data.report);
 
     setWorkspace((prev) =>
@@ -1188,16 +1328,20 @@ export default function App() {
           }
         : prev
     );
-    return savedReport;
+    return {
+      report: savedReport,
+      skipped: false,
+      skippedDuplicatesCount: data.skippedDuplicatesCount ?? 0,
+    };
   };
 
   const handleSendViaGmail = async (payload: {
     digestId?: string;
     refreshJobs?: boolean;
     recipientEmail: string;
-  }): Promise<DigestReport | null> => {
+  }): Promise<DigestActionResult> => {
     const uid = requireAuthUid();
-    if (!workspace) return null;
+    if (!workspace) return { report: null };
 
     let accessToken = await ensureGmailToken();
     if (!accessToken) {
@@ -1217,6 +1361,7 @@ export default function App() {
         ignoredJobs: workspace.ignoredJobs ?? [],
         preferenceSignals: extractPreferenceSignals(workspace),
         digestSettings: workspace.digestSettings,
+        previousDigests: existingReport ? undefined : compactDigestsForRequest(workspace.digests),
         refreshJobs: payload.refreshJobs,
         recipientEmail: payload.recipientEmail,
       });
@@ -1229,6 +1374,22 @@ export default function App() {
       );
       const savedNewJobs =
         uniqueNew.length > 0 ? await createJobsInFirestore(uid, uniqueNew) : [];
+
+      if (data.skipped || !data.report) {
+        if (savedNewJobs.length > 0) {
+          setWorkspace((prev) =>
+            prev ? { ...prev, jobs: [...savedNewJobs, ...prev.jobs] } : prev
+          );
+        }
+        return {
+          report: null,
+          skipped: true,
+          skippedDuplicatesCount: data.skippedDuplicatesCount ?? 0,
+          message:
+            data.message ||
+            'No duplicate email sent — all qualifying matches were already included in earlier reports.',
+        };
+      }
 
       let savedReport: DigestReport;
       if (existingReport) {
@@ -1251,7 +1412,11 @@ export default function App() {
             }
           : prev
       );
-      return savedReport;
+      return {
+        report: savedReport,
+        skipped: false,
+        skippedDuplicatesCount: data.skippedDuplicatesCount ?? 0,
+      };
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearAccessToken();
@@ -1259,6 +1424,14 @@ export default function App() {
       }
       throw err;
     }
+  };
+
+  const handleDeleteDigest = async (digestId: string) => {
+    const uid = requireAuthUid();
+    await deleteDigestReportFromFirestore(uid, digestId);
+    setWorkspace((prev) =>
+      prev ? { ...prev, digests: prev.digests.filter((d) => d.id !== digestId) } : prev
+    );
   };
 
   const handleScanGmail = async (daysBack: number): Promise<GmailScanResponse> => {
@@ -1481,6 +1654,8 @@ export default function App() {
         notice={authNotice}
         theme={theme}
         onToggleTheme={toggleTheme}
+        palette={palette}
+        onChangePalette={setPalette}
       />
     );
   }
@@ -1711,6 +1886,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <ThemePaletteDots palette={palette} onChange={setPalette} />
             <button
               type="button"
               onClick={toggleTheme}
@@ -1849,6 +2025,8 @@ export default function App() {
               onRestoreIgnoredJob={handleRestoreIgnoredJob}
               onClearIgnoredJobs={handleClearIgnoredJobs}
               onClearJobs={handleClearJobs}
+              onBulkUpdateJobs={handleBulkUpdateJobs}
+              onBulkIgnoreJobs={handleBulkIgnoreJobs}
               onTailorAndOpen={handleGenerateTailored}
               onOpenStudio={(jobId) => handleOpenStudio(jobId, 'resume')}
               onOpenTracker={() => setActiveNav('tracker')}
@@ -1903,6 +2081,7 @@ export default function App() {
           {activeNav === 'digest' && (
             <DigestView
               settings={workspace.digestSettings}
+              jobs={workspace.jobs}
               digests={workspace.digests}
               smtp={smtp}
               hasResume={hasResume}
@@ -1910,6 +2089,7 @@ export default function App() {
               onSaveSettings={handleSaveDigestSettings}
               onSendNow={handleSendDigestNow}
               onSendViaGmail={handleSendViaGmail}
+              onDeleteDigest={handleDeleteDigest}
               onSwitchAccount={() => void handleGoogleLogin()}
             />
           )}

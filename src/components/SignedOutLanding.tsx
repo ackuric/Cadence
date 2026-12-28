@@ -1,13 +1,16 @@
 import React from 'react';
 import { Inbox, MailCheck, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton.tsx';
+import { ThemePaletteDots, type ThemePalette } from './ThemePaletteDots.tsx';
 
 interface SignedOutLandingProps {
   onSignIn: () => void;
   isSigningIn: boolean;
   notice: string | null;
   theme: 'light' | 'dark';
+  palette: ThemePalette;
   onToggleTheme: () => void;
+  onChangePalette: (palette: ThemePalette) => void;
 }
 
 export function SignedOutLanding({
@@ -15,7 +18,9 @@ export function SignedOutLanding({
   isSigningIn,
   notice,
   theme,
+  palette,
   onToggleTheme,
+  onChangePalette,
 }: SignedOutLandingProps) {
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-150">
@@ -23,24 +28,27 @@ export function SignedOutLanding({
         <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
           Cadence
         </span>
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-        >
-          {theme === 'dark' ? (
-            <>
-              <Sun className="h-3.5 w-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Light</span>
-            </>
-          ) : (
-            <>
-              <Moon className="h-3.5 w-3.5 text-slate-600" />
-              <span className="hidden sm:inline">Dark</span>
-            </>
-          )}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <ThemePaletteDots palette={palette} onChange={onChangePalette} />
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <>
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Light</span>
+              </>
+            ) : (
+              <>
+                <Moon className="h-3.5 w-3.5 text-slate-600" />
+                <span className="hidden sm:inline">Dark</span>
+              </>
+            )}
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 flex items-center justify-center p-6 sm:p-10">

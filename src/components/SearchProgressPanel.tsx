@@ -15,7 +15,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import type { BoardProgress, DigestReport, SearchMatchPreview, SearchProgressState } from '../types.ts';
+import type { BoardProgress, DigestActionResult, SearchMatchPreview, SearchProgressState } from '../types.ts';
 
 interface SearchProgressPanelProps {
   progress: SearchProgressState;
@@ -25,8 +25,8 @@ interface SearchProgressPanelProps {
   canSelectPreview?: (preview: SearchMatchPreview) => boolean;
   onSelectPreview?: (preview: SearchMatchPreview) => boolean;
   defaultRecipientEmail?: string;
-  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestReport | null>;
-  onGenerateReportOnly?: () => Promise<DigestReport | null>;
+  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestActionResult>;
+  onGenerateReportOnly?: () => Promise<DigestActionResult>;
   onOpenDigest?: () => void;
 }
 
@@ -80,7 +80,7 @@ export function SearchProgressPanel({
   const [promptDismissed, setPromptDismissed] = useState(false);
   const [sendingMode, setSendingMode] = useState<'gmail' | 'compile' | null>(null);
   const [reportResult, setReportResult] = useState<{
-    type: 'success' | 'error';
+    type: 'success' | 'info' | 'error';
     message: string;
   } | null>(null);
 
@@ -110,13 +110,20 @@ export function SearchProgressPanel({
     setSendingMode('gmail');
     setReportResult(null);
     try {
-      const report = await onSendReportViaGmail(clean);
-      setReportResult({
-        type: 'success',
-        message:
-          report?.deliveryNote ||
-          `Job Scout report sent to ${clean}.`,
-      });
+      const result = await onSendReportViaGmail(clean);
+      if (result.skipped) {
+        setReportResult({
+          type: 'info',
+          message:
+            result.message ||
+            'No duplicate email sent — all qualifying matches were already reported earlier.',
+        });
+      } else {
+        setReportResult({
+          type: 'success',
+          message: result.report?.deliveryNote || `Job Scout report sent to ${clean}.`,
+        });
+      }
     } catch (err) {
       setReportResult({
         type: 'error',
@@ -132,13 +139,20 @@ export function SearchProgressPanel({
     setSendingMode('compile');
     setReportResult(null);
     try {
-      const report = await onGenerateReportOnly();
-      setReportResult({
-        type: 'success',
-        message:
-          report?.deliveryNote ||
-          'Report compiled and saved to Daily Digest.',
-      });
+      const result = await onGenerateReportOnly();
+      if (result.skipped) {
+        setReportResult({
+          type: 'info',
+          message:
+            result.message ||
+            'No new unreported matches found — previously reported matches were skipped.',
+        });
+      } else {
+        setReportResult({
+          type: 'success',
+          message: result.report?.deliveryNote || 'Report compiled and saved to Daily Digest.',
+        });
+      }
     } catch (err) {
       setReportResult({
         type: 'error',
@@ -343,7 +357,9 @@ export function SearchProgressPanel({
                 className={`flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between rounded-lg border px-3.5 py-2.5 text-xs ${
                   reportResult.type === 'success'
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200'
-                    : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300'
+                    : reportResult.type === 'info'
+                      ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200'
+                      : 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300'
                 }`}
               >
                 <span>{reportResult.message}</span>
@@ -357,7 +373,7 @@ export function SearchProgressPanel({
                       Try again
                     </button>
                   )}
-                  {reportResult.type === 'success' && onOpenDigest && (
+                  {(reportResult.type === 'success' || reportResult.type === 'info') && onOpenDigest && (
                     <button
                       type="button"
                       onClick={onOpenDigest}

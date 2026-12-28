@@ -534,7 +534,7 @@ export async function loadUserWorkspaceFromFirestore(
     getDocs(query(collection(db, 'users', uid, 'ignoredJobs'), where('ownerId', '==', uid), limit(200))).catch(
       (err) => handleFirestoreError(err, OperationType.LIST, ignoredPath)
     ),
-    getDocs(query(collection(db, 'users', uid, 'digests'), where('ownerId', '==', uid), limit(30))).catch(
+    getDocs(query(collection(db, 'users', uid, 'digests'), where('ownerId', '==', uid), limit(50))).catch(
       (err) => handleFirestoreError(err, OperationType.LIST, digestsPath)
     ),
   ]);
@@ -831,6 +831,74 @@ export async function updateDigestReportInFirestore(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export async function deleteDigestReportFromFirestore(
+  uid: string,
+  digestId: string
+): Promise<void> {
+  const safeId = sanitizeDocId(digestId);
+  const path = `users/${uid}/digests/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'digests', safeId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function bulkUpdateJobsInFirestore(
+  uid: string,
+  updates: Array<{
+    id: string;
+    status: JobMatch['status'];
+    applicationTracker?: JobMatch['applicationTracker'];
+  }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < updates.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    for (const item of updates.slice(i, i + CHUNK_SIZE)) {
+      const safeId = sanitizeDocId(item.id);
+      const payload: Record<string, unknown | FieldValue> = {
+        status: item.status,
+        updatedAt: serverTimestamp(),
+      };
+      if (item.applicationTracker !== undefined) {
+        payload.applicationTracker = stripUndefined(normalizeTracker(item.applicationTracker));
+      }
+      batch.update(doc(db, 'users', uid, 'jobs', safeId), payload);
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/jobs`);
+    }
+  }
+}
+
+export async function bulkIgnoreJobsInFirestore(
+  uid: string,
+  ignoredItems: IgnoredJob[],
+  deleteJobIds: string[]
+): Promise<IgnoredJob[]> {
+  if (ignoredItems.length === 0 && deleteJobIds.length === 0) return [];
+  const saved: IgnoredJob[] = [];
+  const batch = writeBatch(db);
+  for (const item of ignoredItems) {
+    const { id, data } = toIgnoredDocPayload(uid, item);
+    batch.set(doc(db, 'users', uid, 'ignoredJobs', id), data);
+    saved.push({ ...item, id });
+  }
+  for (const jobId of deleteJobIds) {
+    batch.delete(doc(db, 'users', uid, 'jobs', sanitizeDocId(jobId)));
+  }
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/ignoredJobs`);
+  }
+  return saved;
 }
 
 export function extractPreferenceSignals(workspace: WorkspaceState) {

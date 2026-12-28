@@ -28,6 +28,12 @@
           if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
             document.documentElement.classList.add('dark');
           }
+          var palette = localStorage.getItem('cadence-palette');
+          if (palette === 'blue' || palette === 'purple' || palette === 'grayscale') {
+            document.documentElement.dataset.palette = palette;
+          } else {
+            document.documentElement.dataset.palette = 'blue';
+          }
         } catch (e) {}
       })();
     </script>

@@ -373,15 +373,27 @@ export function generateDigestStateless(payload: {
   ignoredJobs: IgnoredJob[];
   preferenceSignals: PreferenceSignals;
   digestSettings: DigestSettings;
+  previousDigests?: Array<Pick<DigestReport, 'deliveryStatus' | 'items'>>;
   refreshJobs: boolean;
-}): Promise<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }> {
-  return request<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }>(
-    '/api/digest/generate',
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }
-  );
+}): Promise<{
+  report: DigestReport | null;
+  skipped?: boolean;
+  skippedDuplicatesCount?: number;
+  message?: string;
+  newJobs: JobMatch[];
+  smtp: SmtpStatus;
+}> {
+  return request<{
+    report: DigestReport | null;
+    skipped?: boolean;
+    skippedDuplicatesCount?: number;
+    message?: string;
+    newJobs: JobMatch[];
+    smtp: SmtpStatus;
+  }>('/api/digest/generate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function sendDigestViaGmailApi(
@@ -394,18 +406,30 @@ export function sendDigestViaGmailApi(
     ignoredJobs?: IgnoredJob[];
     preferenceSignals?: PreferenceSignals;
     digestSettings?: DigestSettings;
+    previousDigests?: Array<Pick<DigestReport, 'deliveryStatus' | 'items'>>;
     refreshJobs?: boolean;
     recipientEmail?: string;
   }
-): Promise<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }> {
-  return request<{ report: DigestReport; newJobs: JobMatch[]; smtp: SmtpStatus }>(
-    '/api/gmail/send-digest',
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ ...payload, stateless: true }),
-    }
-  );
+): Promise<{
+  report: DigestReport | null;
+  skipped?: boolean;
+  skippedDuplicatesCount?: number;
+  message?: string;
+  newJobs: JobMatch[];
+  smtp: SmtpStatus;
+}> {
+  return request<{
+    report: DigestReport | null;
+    skipped?: boolean;
+    skippedDuplicatesCount?: number;
+    message?: string;
+    newJobs: JobMatch[];
+    smtp: SmtpStatus;
+  }>('/api/gmail/send-digest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({ ...payload, stateless: true }),
+  });
 }
 
 export function scanGmailReplies(

@@ -7,6 +7,13 @@ import type {
   ResumeProfile,
   SmtpStatus,
 } from '../src/types.ts';
+import {
+  extractReportedIdentifiers,
+  isJobAlreadyReported,
+  normalizeDigestJobKey,
+  normalizeDigestListingUrl,
+  type DigestDedupSource,
+} from '../src/lib/digest.ts';
 import crypto from 'node:crypto';
 
 function escapeHtml(value: string): string {
@@ -71,19 +78,48 @@ export function getZonedDateParts(date: Date, timeZone: string): {
   };
 }
 
-export function buildDigestReport(params: {
+export interface BuildDigestResult {
+  report: DigestReport;
+  skippedDuplicatesCount: number;
+}
+
+export function buildDigestReportWithStats(params: {
   resume: ResumeProfile;
   jobs: JobMatch[];
   settings: DigestSettings;
   trigger: 'scheduled' | 'manual';
   scheduledForDate: string;
-}): DigestReport {
-  const { resume, jobs, settings, trigger, scheduledForDate } = params;
+  previousDigests?: DigestDedupSource[];
+}): BuildDigestResult {
+  const { resume, jobs, settings, trigger, scheduledForDate, previousDigests = [] } = params;
 
-  const eligible = jobs
+  const reported = extractReportedIdentifiers(previousDigests);
+  const seenKeys = new Set<string>();
+  const seenUrls = new Set<string>();
+  const uniqueFresh: JobMatch[] = [];
+  let skippedDuplicatesCount = 0;
+
+  const sortedCandidates = jobs
     .filter((j) => j.status !== 'dismissed' && j.matchScore >= settings.minMatchScore)
-    .sort((a, b) => b.matchScore - a.matchScore)
-    .slice(0, settings.maxJobsPerReport);
+    .sort((a, b) => b.matchScore - a.matchScore);
+
+  for (const job of sortedCandidates) {
+    const key = normalizeDigestJobKey(job.company, job.title);
+    const url = normalizeDigestListingUrl(job.listingUrl);
+    if ((key !== '::' && seenKeys.has(key)) || (url && seenUrls.has(url))) {
+      continue;
+    }
+    if (key !== '::') seenKeys.add(key);
+    if (url) seenUrls.add(url);
+
+    if (isJobAlreadyReported(job, reported)) {
+      skippedDuplicatesCount++;
+      continue;
+    }
+    uniqueFresh.push(job);
+  }
+
+  const eligible = uniqueFresh.slice(0, settings.maxJobsPerReport);
 
   const items: DigestReportItem[] = eligible.map((job) => {
     let tailoringStatus = 'Original resume selected';
@@ -116,10 +152,17 @@ export function buildDigestReport(params: {
       ? Math.round(items.reduce((acc, item) => acc + item.matchScore, 0) / items.length)
       : 0;
 
+  const skippedSuffix =
+    skippedDuplicatesCount > 0
+      ? ` · ${skippedDuplicatesCount} previously reported match${skippedDuplicatesCount === 1 ? '' : 'es'} skipped`
+      : '';
+
   const subject =
     items.length > 0
-      ? `Daily Job Digest (${scheduledForDate}): ${items.length} Top Matches (Avg ${avgScore}% Fit)`
-      : `Daily Job Digest (${scheduledForDate}): No New Matches Above ${settings.minMatchScore}%`;
+      ? `Daily Job Digest (${scheduledForDate}): ${items.length} New Match${items.length === 1 ? '' : 'es'} (Avg ${avgScore}% Fit)`
+      : skippedDuplicatesCount > 0
+        ? `Daily Job Digest (${scheduledForDate}): No New Unreported Matches`
+        : `Daily Job Digest (${scheduledForDate}): No New Matches Above ${settings.minMatchScore}%`;
 
   const htmlRows = items
     .map(
@@ -161,9 +204,9 @@ export function buildDigestReport(params: {
     <tr>
       <td style="padding:28px 32px;border-bottom:1px solid #e2e8f0;">
         <div style="font-size:12px;font-weight:600;color:#1d4ed8;letter-spacing:0.04em;margin-bottom:6px;">CADENCE DAILY JOB REPORT</div>
-        <h1 style="margin:0 0 6px 0;font-size:22px;line-height:1.3;color:#0f172a;">Top Career Matches for ${escapeHtml(resume.fullName || 'Your Profile')}</h1>
+        <h1 style="margin:0 0 6px 0;font-size:22px;line-height:1.3;color:#0f172a;">New Career Matches for ${escapeHtml(resume.fullName || 'Your Profile')}</h1>
         <div style="font-size:13px;color:#64748b;">
-          ${escapeHtml(scheduledForDate)} · ${items.length} matches above ${settings.minMatchScore}% fit · Average fit ${avgScore}%
+          ${escapeHtml(scheduledForDate)} · ${items.length} new match${items.length === 1 ? '' : 'es'} above ${settings.minMatchScore}% fit · Average fit ${avgScore}%${escapeHtml(skippedSuffix)}
         </div>
       </td>
     </tr>
@@ -172,7 +215,11 @@ export function buildDigestReport(params: {
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
           ${
             htmlRows ||
-            `<tr><td style="padding:24px 0;font-size:14px;color:#475569;">No active matches met your ${settings.minMatchScore}% match threshold today. Adjust your search parameters or run a fresh scan in Cadence.</td></tr>`
+            `<tr><td style="padding:24px 0;font-size:14px;color:#475569;">${
+              skippedDuplicatesCount > 0
+                ? `No new unreported matches met your ${settings.minMatchScore}% threshold. ${skippedDuplicatesCount} previously reported match${skippedDuplicatesCount === 1 ? ' was' : 'es were'} skipped to avoid duplicates.`
+                : `No active matches met your ${settings.minMatchScore}% match threshold today. Adjust your search parameters or run a fresh scan in Cadence.`
+            }</td></tr>`
           }
         </table>
       </td>
@@ -189,7 +236,7 @@ export function buildDigestReport(params: {
   const textBody = [
     `CADENCE DAILY JOB REPORT — ${scheduledForDate}`,
     `Profile: ${resume.fullName || 'Candidate'}`,
-    `Matches included: ${items.length} (Threshold: ${settings.minMatchScore}%+ · Avg Fit: ${avgScore}%)`,
+    `New matches included: ${items.length} (Threshold: ${settings.minMatchScore}%+ · Avg Fit: ${avgScore}%${skippedSuffix})`,
     `============================================================`,
     '',
     ...(items.length > 0
@@ -203,28 +250,53 @@ export function buildDigestReport(params: {
           `   Listing: ${item.listingUrl}`,
           '',
         ])
-      : [`No active matches met your ${settings.minMatchScore}% match threshold today.`]),
+      : [
+          skippedDuplicatesCount > 0
+            ? `No new unreported matches met your ${settings.minMatchScore}% threshold. (${skippedDuplicatesCount} previously reported match${skippedDuplicatesCount === 1 ? '' : 'es'} skipped to prevent duplicates.)`
+            : `No active matches met your ${settings.minMatchScore}% match threshold today.`,
+        ]),
     `------------------------------------------------------------`,
     `Reminder: Tailored resumes are optional and require your explicit review in Cadence before any submission.`,
   ]
     .filter((line) => line !== undefined)
     .join('\n');
 
+  const deliveryNote =
+    items.length === 0 && skippedDuplicatesCount > 0
+      ? `No new unreported matches above ${settings.minMatchScore}%. Skipped ${skippedDuplicatesCount} duplicate match${skippedDuplicatesCount === 1 ? '' : 'es'} already included in earlier reports.`
+      : skippedDuplicatesCount > 0
+        ? `Report compiled with ${items.length} new match${items.length === 1 ? '' : 'es'} (${skippedDuplicatesCount} previously reported duplicate${skippedDuplicatesCount === 1 ? '' : 's'} skipped).`
+        : 'Report compiled and ready to deliver.';
+
   return {
-    id: crypto.randomUUID(),
-    generatedAt: new Date().toISOString(),
-    scheduledForDate,
-    trigger,
-    recipientEmail: settings.recipientEmail,
-    subject,
-    matchCount: items.length,
-    averageMatchScore: avgScore,
-    deliveryStatus: 'ready_manual',
-    deliveryNote: 'Report compiled and ready to deliver.',
-    items,
-    htmlBody,
-    textBody,
+    report: {
+      id: crypto.randomUUID(),
+      generatedAt: new Date().toISOString(),
+      scheduledForDate,
+      trigger,
+      recipientEmail: settings.recipientEmail,
+      subject,
+      matchCount: items.length,
+      averageMatchScore: avgScore,
+      deliveryStatus: 'ready_manual',
+      deliveryNote,
+      items,
+      htmlBody,
+      textBody,
+    },
+    skippedDuplicatesCount,
   };
+}
+
+export function buildDigestReport(params: {
+  resume: ResumeProfile;
+  jobs: JobMatch[];
+  settings: DigestSettings;
+  trigger: 'scheduled' | 'manual';
+  scheduledForDate: string;
+  previousDigests?: DigestDedupSource[];
+}): DigestReport {
+  return buildDigestReportWithStats(params).report;
 }
 
 export async function deliverDigestIfSmtpConfigured(

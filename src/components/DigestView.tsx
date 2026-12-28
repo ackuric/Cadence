@@ -12,22 +12,31 @@ import {
   Trash2,
 } from 'lucide-react';
 import { downloadDigestEml } from '../lib/api.ts';
+import { countUnreportedEligibleJobs } from '../lib/digest.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
-import type { DigestReport, DigestSettings, SmtpStatus } from '../types.ts';
+import type {
+  DigestActionResult,
+  DigestReport,
+  DigestSettings,
+  JobMatch,
+  SmtpStatus,
+} from '../types.ts';
 
 interface DigestViewProps {
   settings: DigestSettings;
+  jobs: JobMatch[];
   digests: DigestReport[];
   smtp: SmtpStatus;
   hasResume: boolean;
   connectedEmail: string | null;
   onSaveSettings: (settings: Partial<DigestSettings>) => Promise<void>;
-  onSendNow: (refreshJobs: boolean) => Promise<DigestReport | null>;
+  onSendNow: (refreshJobs: boolean) => Promise<DigestActionResult>;
   onSendViaGmail: (payload: {
     digestId?: string;
     refreshJobs?: boolean;
     recipientEmail: string;
-  }) => Promise<DigestReport | null>;
+  }) => Promise<DigestActionResult>;
+  onDeleteDigest: (digestId: string) => Promise<void>;
   onSwitchAccount: () => void;
 }
 
@@ -62,6 +71,7 @@ function deliveryLabel(status: DigestReport['deliveryStatus']): { text: string; 
 
 export function DigestView({
   settings,
+  jobs,
   digests,
   smtp,
   hasResume,
@@ -69,6 +79,7 @@ export function DigestView({
   onSaveSettings,
   onSendNow,
   onSendViaGmail,
+  onDeleteDigest,
   onSwitchAccount,
 }: DigestViewProps) {
   const detectedTz = useMemo(() => {
@@ -118,9 +129,16 @@ export function DigestView({
     recipient: string;
   } | null>(null);
   const [isSendingGmail, setIsSendingGmail] = useState(false);
+  const [confirmDeleteDigest, setConfirmDeleteDigest] = useState<DigestReport | null>(null);
+  const [isDeletingDigest, setIsDeletingDigest] = useState(false);
 
   const selectedDigest =
     digests.find((d) => d.id === selectedDigestId) ?? digests[0] ?? null;
+
+  const unreportedStats = useMemo(
+    () => countUnreportedEligibleJobs(jobs, digests, minMatchScore),
+    [jobs, digests, minMatchScore]
+  );
 
   const normalizeTimes = (list: string[]) =>
     Array.from(new Set(list.filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)))).sort().slice(0, 6);
@@ -271,10 +289,12 @@ export function DigestView({
         includeTailoringNotes,
         autoRunSearchBeforeDigest,
       });
-      const report = await onSendNow(refreshOnManualSend);
-      if (report) {
-        setSelectedDigestId(report.id);
-        setNotice(report.deliveryNote);
+      const result = await onSendNow(refreshOnManualSend);
+      if (result.report) {
+        setSelectedDigestId(result.report.id);
+        setNotice(result.report.deliveryNote);
+      } else if (result.skipped && result.message) {
+        setNotice(result.message);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to generate digest report.');
@@ -336,14 +356,16 @@ export function DigestView({
           autoRunSearchBeforeDigest,
         });
       }
-      const report = await onSendViaGmail({
+      const result = await onSendViaGmail({
         digestId: confirmGmailTarget.digestId,
         refreshJobs: confirmGmailTarget.mode === 'fresh' ? refreshOnManualSend : false,
         recipientEmail: confirmGmailTarget.recipient,
       });
-      if (report) {
-        setSelectedDigestId(report.id);
-        setNotice(report.deliveryNote);
+      if (result.report) {
+        setSelectedDigestId(result.report.id);
+        setNotice(result.report.deliveryNote);
+      } else if (result.skipped && result.message) {
+        setNotice(result.message);
       }
       setConfirmGmailTarget(null);
     } catch (err) {
@@ -656,6 +678,23 @@ export function DigestView({
                     Also run a fresh job scan when clicking &ldquo;{smtp.configured ? 'Send Digest Now' : 'Generate Report'}&rdquo;.
                   </span>
                 </label>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      Duplicate protection active
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                      {unreportedStats.newCount} new · {unreportedStats.alreadyReportedCount} skipped
+                    </span>
+                  </div>
+                  <p className="mt-1 leading-snug">
+                    {unreportedStats.newCount > 0
+                      ? `${unreportedStats.newCount} unreported match${unreportedStats.newCount === 1 ? '' : 'es'} at ${minMatchScore}%+ ready for the next report.`
+                      : unreportedStats.alreadyReportedCount > 0
+                        ? `All ${unreportedStats.alreadyReportedCount} match${unreportedStats.alreadyReportedCount === 1 ? '' : 'es'} at ${minMatchScore}%+ were already reported and will not be resent.`
+                        : `Matches already included in any past report are automatically skipped.`}
+                  </p>
+                </div>
               </div>
             </div>
           </section>
@@ -870,20 +909,42 @@ export function DigestView({
           </section>
 
           {/* Past Reports Archive */}
-          {digests.length > 0 && (
-            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Report History</h2>
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="border-b border-slate-200 dark:border-slate-800 px-5 py-3.5 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Report History
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Archived reports are saved privately in your cloud account and used to skip duplicate matches.
+                </p>
               </div>
+              <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                {digests.length} archived
+              </span>
+            </div>
+
+            {digests.length === 0 ? (
+              <div className="px-5 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                Sent and compiled reports will appear here with timestamps, recipients, and delivery status.
+              </div>
+            ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {digests.map((digest) => {
                   const active = selectedDigest?.id === digest.id;
                   const status = deliveryLabel(digest.deliveryStatus);
                   return (
-                    <button
+                    <div
                       key={digest.id}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setSelectedDigestId(digest.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedDigestId(digest.id);
+                        }
+                      }}
                       className={`w-full text-left px-5 py-3.5 flex items-center justify-between gap-4 transition-colors cursor-pointer ${
                         active
                           ? 'bg-blue-50/60 dark:bg-blue-950/40'
@@ -895,29 +956,89 @@ export function DigestView({
                           {digest.subject}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span className="font-mono tabular-nums">{digest.scheduledForDate}</span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(digest.generatedAt).toLocaleString()}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {digest.matchCount} match{digest.matchCount === 1 ? '' : 'es'}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span>{digest.trigger === 'scheduled' ? 'Scheduled' : 'Manual'}</span>
                           <span aria-hidden="true">·</span>
-                          <span>{digest.recipientEmail || 'No recipient set'}</span>
+                          <span className="truncate">{digest.recipientEmail || 'No recipient set'}</span>
                         </div>
                       </div>
-                      <div className="shrink-0 text-right">
-                        <div className={`text-xs font-semibold ${status.className}`}>
-                          {status.text}
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="text-right">
+                          <div className={`text-xs font-semibold ${status.className}`}>
+                            {status.text}
+                          </div>
+                          <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            Avg {digest.averageMatchScore}% fit
+                          </div>
                         </div>
-                        <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          Avg {digest.averageMatchScore}% fit
-                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteDigest(digest);
+                          }}
+                          title="Delete report from history"
+                          aria-label={`Delete report ${digest.subject}`}
+                          className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 dark:text-slate-400 hover:bg-red-50 hover:text-red-700 hover:border-red-200 dark:hover:bg-red-950/50 dark:hover:text-red-300 dark:hover:border-red-900/60 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
-            </section>
-          )}
+            )}
+          </section>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteDigest)}
+        title="Delete report from history?"
+        description="This permanently removes the archived report from your cloud history. Any matches that were only in this report may appear again in future digests."
+        details={
+          confirmDeleteDigest
+            ? [
+                { label: 'Subject', value: confirmDeleteDigest.subject },
+                { label: 'Generated', value: new Date(confirmDeleteDigest.generatedAt).toLocaleString() },
+              ]
+            : []
+        }
+        confirmLabel="Delete Report"
+        confirmVariant="danger"
+        isBusy={isDeletingDigest}
+        onCancel={() => setConfirmDeleteDigest(null)}
+        onConfirm={() => {
+          if (!confirmDeleteDigest) return;
+          const targetId = confirmDeleteDigest.id;
+          void (async () => {
+            setIsDeletingDigest(true);
+            setError(null);
+            try {
+              await onDeleteDigest(targetId);
+              if (selectedDigestId === targetId) {
+                const next = digests.find((d) => d.id !== targetId);
+                setSelectedDigestId(next?.id ?? null);
+              }
+              setNotice('Deleted report from Report History.');
+              setConfirmDeleteDigest(null);
+            } catch (err) {
+              setError(err instanceof Error ? err.message : 'Failed to delete report.');
+              setConfirmDeleteDigest(null);
+            } finally {
+              setIsDeletingDigest(false);
+            }
+          })();
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(confirmGmailTarget)}

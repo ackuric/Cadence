@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   CalendarClock,
   CheckCircle2,
   ClipboardPaste,
@@ -24,7 +25,7 @@ import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { SearchProgressPanel } from './SearchProgressPanel.tsx';
 import type {
   ApplicationTracker,
-  DigestReport,
+  DigestActionResult,
   IgnoredJob,
   JobMatch,
   JobStatus,
@@ -60,6 +61,8 @@ interface JobsViewProps {
   onRestoreIgnoredJob: (key: string) => Promise<JobMatch | null>;
   onClearIgnoredJobs: (key?: string) => Promise<void>;
   onClearJobs: () => Promise<void>;
+  onBulkUpdateJobs: (jobIds: string[], status: 'saved' | 'applied') => Promise<void>;
+  onBulkIgnoreJobs: (jobIds: string[]) => Promise<void>;
   onTailorAndOpen: (jobId: string) => Promise<void>;
   onOpenStudio: (jobId: string) => void;
   onOpenTracker: () => void;
@@ -68,8 +71,8 @@ interface JobsViewProps {
   onStopSearch: () => void;
   onDismissSearchProgress: () => void;
   defaultRecipientEmail?: string;
-  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestReport | null>;
-  onGenerateReportOnly?: () => Promise<DigestReport | null>;
+  onSendReportViaGmail?: (recipientEmail: string) => Promise<DigestActionResult>;
+  onGenerateReportOnly?: () => Promise<DigestActionResult>;
   onOpenDigest?: () => void;
 }
 
@@ -112,6 +115,8 @@ export function JobsView({
   onRestoreIgnoredJob,
   onClearIgnoredJobs,
   onClearJobs,
+  onBulkUpdateJobs,
+  onBulkIgnoreJobs,
   onTailorAndOpen,
   onOpenStudio,
   onOpenTracker,
@@ -150,6 +155,10 @@ export function JobsView({
   >(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoringKey, setRestoringKey] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [isBulkBusy, setIsBulkBusy] = useState(false);
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+  const [showBulkIgnoreConfirm, setShowBulkIgnoreConfirm] = useState(false);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const matchesSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -304,6 +313,87 @@ export function JobsView({
 
   const selectedJob =
     filteredJobs.find((j) => j.id === selectedId) ?? filteredJobs[0] ?? null;
+
+  const selectedVisibleIds = useMemo(
+    () => filteredJobs.filter((j) => selectedIds.has(j.id)).map((j) => j.id),
+    [filteredJobs, selectedIds]
+  );
+
+  const allVisibleSelected =
+    filteredJobs.length > 0 && selectedVisibleIds.length === filteredJobs.length;
+
+  const toggleSelectJob = (jobId: string) => {
+    setBulkNotice(null);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) {
+        next.delete(jobId);
+      } else {
+        next.add(jobId);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setBulkNotice(null);
+    setSelectedIds((prev) => {
+      if (allVisibleSelected) {
+        const next = new Set(prev);
+        for (const j of filteredJobs) next.delete(j.id);
+        return next;
+      }
+      const next = new Set(prev);
+      for (const j of filteredJobs) next.add(j.id);
+      return next;
+    });
+  };
+
+  const handleBulkStatus = async (status: 'saved' | 'applied') => {
+    if (selectedVisibleIds.length === 0) return;
+    setIsBulkBusy(true);
+    setActionError(null);
+    setBulkNotice(null);
+    try {
+      await onBulkUpdateJobs(selectedVisibleIds, status);
+      const count = selectedVisibleIds.length;
+      setSelectedIds(new Set());
+      setBulkNotice(
+        status === 'saved'
+          ? `Saved ${count} listing${count === 1 ? '' : 's'}.`
+          : `Marked ${count} listing${count === 1 ? '' : 's'} as Applied.`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to apply bulk update.'
+      );
+    } finally {
+      setIsBulkBusy(false);
+    }
+  };
+
+  const handleConfirmBulkIgnore = async () => {
+    if (selectedVisibleIds.length === 0) return;
+    setIsBulkBusy(true);
+    setActionError(null);
+    setBulkNotice(null);
+    try {
+      const count = selectedVisibleIds.length;
+      await onBulkIgnoreJobs(selectedVisibleIds);
+      setSelectedIds(new Set());
+      setShowBulkIgnoreConfirm(false);
+      setBulkNotice(
+        `Moved ${count} listing${count === 1 ? '' : 's'} to your Ignore list.`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to ignore selected listings.'
+      );
+      setShowBulkIgnoreConfirm(false);
+    } finally {
+      setIsBulkBusy(false);
+    }
+  };
 
   // Metrics
   const activeJobs = jobs.filter((j) => j.status !== 'dismissed');
@@ -856,11 +946,91 @@ export function JobsView({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+        <div className="space-y-3">
+          {bulkNotice && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+              <span>{bulkNotice}</span>
+              <button
+                type="button"
+                onClick={() => setBulkNotice(null)}
+                className="font-semibold underline cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {selectedVisibleIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/80 dark:bg-blue-950/60 px-4 py-2.5">
+              <div className="text-xs font-semibold text-blue-900 dark:text-blue-200">
+                {selectedVisibleIds.length} listing{selectedVisibleIds.length === 1 ? '' : 's'} selected
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBulkBusy}
+                  onClick={() => void handleBulkStatus('saved')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <Bookmark className="h-3.5 w-3.5" />
+                  Save
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkBusy}
+                  onClick={() => void handleBulkStatus('applied')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 dark:bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Mark Applied
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkBusy}
+                  onClick={() => setShowBulkIgnoreConfirm(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/60 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <ThumbsDown className="h-3.5 w-3.5" />
+                  Ignore
+                </button>
+                <button
+                  type="button"
+                  disabled={isBulkBusy}
+                  onClick={() => setSelectedIds(new Set())}
+                  className="px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer whitespace-nowrap"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
           {/* Left: Subtle Alternating Match List (dialed down 1 shade from slate-700 to slate-800) */}
           <div className="lg:col-span-5 bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-xl overflow-hidden divide-y divide-slate-200/90 dark:divide-slate-700/70">
+            <div className="px-5 py-2.5 bg-slate-50/90 dark:bg-slate-900/70 flex items-center justify-between gap-2 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300 font-medium">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                  className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 cursor-pointer"
+                />
+                <span>
+                  {allVisibleSelected
+                    ? `All ${filteredJobs.length} selected`
+                    : `Select all (${filteredJobs.length})`}
+                </span>
+              </label>
+              {selectedVisibleIds.length > 0 && (
+                <span className="font-mono tabular-nums text-[11px] text-blue-700 dark:text-blue-300">
+                  {selectedVisibleIds.length} checked
+                </span>
+              )}
+            </div>
             {filteredJobs.map((job, idx) => {
               const isSelected = selectedJob?.id === job.id;
+              const isChecked = selectedIds.has(job.id);
               const isAlt = idx % 2 === 1;
               return (
                 <div
@@ -883,11 +1053,21 @@ export function JobsView({
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {job.title}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleSelectJob(job.id)}
+                        aria-label={`Select ${job.title} at ${job.company}`}
+                        className="mt-1 h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 dark:text-blue-500 focus:ring-blue-600 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {job.title}
+                        </div>
+                        <div className="mt-0.5 text-sm text-slate-700 dark:text-slate-300 truncate">{job.company}</div>
                       </div>
-                      <div className="mt-0.5 text-sm text-slate-700 dark:text-slate-300 truncate">{job.company}</div>
                     </div>
                     <div className="flex items-start gap-2 shrink-0">
                       <div className="text-right">
@@ -1280,8 +1460,20 @@ export function JobsView({
               </div>
             </div>
           )}
+          </div>
         </div>
       )}
+      <ConfirmDialog
+        open={showBulkIgnoreConfirm}
+        title={`Ignore ${selectedVisibleIds.length} selected listing${selectedVisibleIds.length === 1 ? '' : 's'}?`}
+        description="These roles will be moved to your Ignore list and skipped in future job scouts. You can always restore them later from the Ignored tab."
+        details={[{ label: 'Listings to ignore', value: String(selectedVisibleIds.length) }]}
+        confirmLabel="Ignore Selected"
+        confirmVariant="danger"
+        isBusy={isBulkBusy}
+        onCancel={() => setShowBulkIgnoreConfirm(false)}
+        onConfirm={() => void handleConfirmBulkIgnore()}
+      />
       <ConfirmDialog
         open={showClearConfirm}
         title="Clear unapplied job matches?"

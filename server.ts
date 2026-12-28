@@ -43,7 +43,7 @@ import {
 } from './server/documents.ts';
 import {
   buildDigestEml,
-  buildDigestReport,
+  buildDigestReportWithStats,
   deliverDigestIfSmtpConfigured,
   getSmtpStatus,
   getZonedDateParts,
@@ -1307,19 +1307,39 @@ app.post('/api/digest/send', async (req, res) => {
     }
 
     const { dateStr } = getZonedDateParts(new Date(), workspace.digestSettings.timezone);
-    const draftReport = buildDigestReport({
+    const { report: draftReport, skippedDuplicatesCount } = buildDigestReportWithStats({
       resume: workspace.resume,
       jobs: workspace.jobs,
       settings: workspace.digestSettings,
       trigger: 'manual',
       scheduledForDate: dateStr,
+      previousDigests: workspace.digests,
     });
 
-    const finalReport = await deliverDigestIfSmtpConfigured(draftReport, workspace.digestSettings);
-    workspace.digests = [finalReport, ...workspace.digests].slice(0, 30);
+    if (draftReport.matchCount === 0 && skippedDuplicatesCount > 0) {
+      res.json({
+        workspace,
+        report: null,
+        skipped: true,
+        skippedDuplicatesCount,
+        message: draftReport.deliveryNote,
+        smtp: getSmtpStatus(),
+      });
+      return;
+    }
+
+    const delivered = await deliverDigestIfSmtpConfigured(draftReport, workspace.digestSettings);
+    const finalReport: DigestReport =
+      skippedDuplicatesCount > 0 && delivered.deliveryStatus === 'sent_smtp'
+        ? {
+            ...delivered,
+            deliveryNote: `${delivered.deliveryNote} Skipped ${skippedDuplicatesCount} duplicate match${skippedDuplicatesCount === 1 ? '' : 'es'} already reported earlier.`,
+          }
+        : delivered;
+    workspace.digests = [finalReport, ...workspace.digests].slice(0, 50);
     saveWorkspace(workspace);
 
-    res.json({ workspace, report: finalReport, smtp: getSmtpStatus() });
+    res.json({ workspace, report: finalReport, skipped: false, skippedDuplicatesCount, smtp: getSmtpStatus() });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to generate digest';
     res.status(500).json({ error: message });
@@ -1351,6 +1371,7 @@ app.post('/api/digest/generate', async (req, res) => {
       ignoredJobs = [],
       preferenceSignals,
       digestSettings,
+      previousDigests = [],
       refreshJobs = false,
     } = (req.body ?? {}) as {
       resume?: ResumeProfile;
@@ -1359,6 +1380,7 @@ app.post('/api/digest/generate', async (req, res) => {
       ignoredJobs?: IgnoredJob[];
       preferenceSignals?: PreferenceSignals;
       digestSettings?: DigestSettings;
+      previousDigests?: Array<Pick<DigestReport, 'deliveryStatus' | 'items'>>;
       refreshJobs?: boolean;
     };
 
@@ -1379,15 +1401,36 @@ app.post('/api/digest/generate', async (req, res) => {
     }
 
     const { dateStr } = getZonedDateParts(new Date(), digestSettings.timezone);
-    const draftReport = buildDigestReport({
+    const { report: draftReport, skippedDuplicatesCount } = buildDigestReportWithStats({
       resume,
       jobs: workingJobs,
       settings: digestSettings,
       trigger: 'manual',
       scheduledForDate: dateStr,
+      previousDigests: Array.isArray(previousDigests) ? previousDigests : [],
     });
-    const finalReport = await deliverDigestIfSmtpConfigured(draftReport, digestSettings);
-    res.json({ report: finalReport, newJobs, smtp: getSmtpStatus() });
+
+    if (draftReport.matchCount === 0 && skippedDuplicatesCount > 0) {
+      res.json({
+        report: null,
+        skipped: true,
+        skippedDuplicatesCount,
+        message: draftReport.deliveryNote,
+        newJobs,
+        smtp: getSmtpStatus(),
+      });
+      return;
+    }
+
+    const delivered = await deliverDigestIfSmtpConfigured(draftReport, digestSettings);
+    const finalReport: DigestReport =
+      skippedDuplicatesCount > 0 && delivered.deliveryStatus === 'sent_smtp'
+        ? {
+            ...delivered,
+            deliveryNote: `${delivered.deliveryNote} Skipped ${skippedDuplicatesCount} duplicate match${skippedDuplicatesCount === 1 ? '' : 'es'} already reported earlier.`,
+          }
+        : delivered;
+    res.json({ report: finalReport, skipped: false, skippedDuplicatesCount, newJobs, smtp: getSmtpStatus() });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate digest' });
   }
@@ -1430,6 +1473,7 @@ app.post('/api/gmail/send-digest', async (req, res) => {
       ignoredJobs,
       preferenceSignals,
       digestSettings,
+      previousDigests,
       stateless,
     } = req.body ?? {};
 
@@ -1450,6 +1494,7 @@ app.post('/api/gmail/send-digest', async (req, res) => {
     let reportIdx = -1;
     let reportToSend: DigestReport | null = null;
     let newJobs: JobMatch[] = [];
+    let skippedDuplicatesCount = 0;
 
     if (incomingReport) {
       reportToSend = { ...(incomingReport as DigestReport), recipientEmail: targetRecipient };
@@ -1464,6 +1509,8 @@ app.post('/api/gmail/send-digest', async (req, res) => {
       const activeResume: ResumeProfile = resume ?? workspace!.resume;
       const activeCriteria: SearchCriteria = criteria ?? workspace!.criteria;
       const activeIgnored: IgnoredJob[] = ignoredJobs ?? workspace?.ignoredJobs ?? [];
+      const activePreviousDigests: Array<Pick<DigestReport, 'deliveryStatus' | 'items'>> =
+        Array.isArray(previousDigests) ? previousDigests : workspace?.digests ?? [];
       let workingJobs: JobMatch[] = Array.isArray(jobs) ? [...jobs] : workspace?.jobs ?? [];
 
       if (refreshJobs && activeResume?.rawText?.trim()) {
@@ -1479,13 +1526,32 @@ app.post('/api/gmail/send-digest', async (req, res) => {
         }
       }
       const { dateStr } = getZonedDateParts(new Date(), activeSettings.timezone);
-      reportToSend = buildDigestReport({
+      const built = buildDigestReportWithStats({
         resume: activeResume,
         jobs: workingJobs,
         settings: { ...activeSettings, recipientEmail: targetRecipient },
         trigger: 'manual',
         scheduledForDate: dateStr,
+        previousDigests: activePreviousDigests,
       });
+      reportToSend = built.report;
+      skippedDuplicatesCount = built.skippedDuplicatesCount;
+
+      if (reportToSend.matchCount === 0) {
+        res.json({
+          workspace,
+          report: null,
+          skipped: true,
+          skippedDuplicatesCount,
+          message:
+            skippedDuplicatesCount > 0
+              ? `No duplicate email sent — all ${skippedDuplicatesCount} qualifying match${skippedDuplicatesCount === 1 ? ' was' : 'es were'} already reported earlier.`
+              : `No email sent — no active matches met your ${activeSettings.minMatchScore}% fit threshold.`,
+          newJobs,
+          smtp: getSmtpStatus(),
+        });
+        return;
+      }
     }
 
     const sent = await sendDigestViaGmail({
@@ -1495,18 +1561,23 @@ app.post('/api/gmail/send-digest', async (req, res) => {
       recipientEmail: targetRecipient,
     });
 
+    const skippedNote =
+      skippedDuplicatesCount > 0
+        ? ` Skipped ${skippedDuplicatesCount} duplicate match${skippedDuplicatesCount === 1 ? '' : 'es'} already reported earlier.`
+        : '';
+
     const finalized: DigestReport = {
       ...reportToSend,
       recipientEmail: targetRecipient,
       deliveryStatus: 'sent_gmail',
-      deliveryNote: `Sent from ${sent.senderEmail || 'your connected Gmail'} to ${targetRecipient} via Gmail.`,
+      deliveryNote: `Sent from ${sent.senderEmail || 'your connected Gmail'} to ${targetRecipient} via Gmail.${skippedNote}`,
     };
 
     if (workspace) {
       if (reportIdx >= 0) {
         workspace.digests[reportIdx] = finalized;
       } else {
-        workspace.digests = [finalized, ...workspace.digests].slice(0, 30);
+        workspace.digests = [finalized, ...workspace.digests].slice(0, 50);
       }
       if (!workspace.digestSettings.recipientEmail.trim()) {
         workspace.digestSettings.recipientEmail = targetRecipient;
@@ -1514,7 +1585,7 @@ app.post('/api/gmail/send-digest', async (req, res) => {
       saveWorkspace(workspace);
     }
 
-    res.json({ workspace, report: finalized, newJobs, smtp: getSmtpStatus() });
+    res.json({ workspace, report: finalized, skipped: false, skippedDuplicatesCount, newJobs, smtp: getSmtpStatus() });
   } catch (err) {
     if (err instanceof GmailApiError) {
       res.status(err.status === 401 ? 401 : err.status >= 400 && err.status < 500 ? err.status : 500).json({
@@ -1796,15 +1867,26 @@ async function runScheduledDigestCheck(): Promise<void> {
     }
 
     const latestDueSlot = dueUnsentSlots[dueUnsentSlots.length - 1];
-    const draftReport = buildDigestReport({
+    const { report: draftReport, skippedDuplicatesCount } = buildDigestReportWithStats({
       resume: workspace.resume,
       jobs: workspace.jobs,
       settings: workspace.digestSettings,
       trigger: 'scheduled',
       scheduledForDate: `${dateStr} ${latestDueSlot}`,
+      previousDigests: workspace.digests,
     });
-    const finalReport = await deliverDigestIfSmtpConfigured(draftReport, workspace.digestSettings);
-    workspace.digests = [finalReport, ...workspace.digests].slice(0, 30);
+
+    if (draftReport.matchCount > 0) {
+      const delivered = await deliverDigestIfSmtpConfigured(draftReport, workspace.digestSettings);
+      const finalReport: DigestReport =
+        skippedDuplicatesCount > 0 && delivered.deliveryStatus === 'sent_smtp'
+          ? {
+              ...delivered,
+              deliveryNote: `${delivered.deliveryNote} Skipped ${skippedDuplicatesCount} duplicate match${skippedDuplicatesCount === 1 ? '' : 'es'} already reported earlier.`,
+            }
+          : delivered;
+      workspace.digests = [finalReport, ...workspace.digests].slice(0, 50);
+    }
 
     // Mark all passed due slots for today as handled so back-to-back duplicates aren't sent
     const updatedToday = Array.from(new Set([...sentToday, ...dueUnsentSlots])).sort();

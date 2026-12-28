@@ -334,6 +334,13 @@ export interface DigestReport {
   textBody: string;
 }
 
+export interface DigestActionResult {
+  report: DigestReport | null;
+  skipped?: boolean;
+  skippedDuplicatesCount?: number;
+  message?: string;
+}
+
 export interface SmtpStatus {
   configured: boolean;
   host: string | null;
